@@ -157,6 +157,6 @@ func readPackedObjectAt(pack []byte, off int64) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("snapshot: unsupported pack object type %d", kind)
 	}
-	framed := append([]byte(fmt.Sprintf("%s %d\x00", kindName, size)), payload...)
+	framed := append(fmt.Appendf(nil, "%s %d\x00", kindName, size), payload...)
 	return framed, nil
 }
