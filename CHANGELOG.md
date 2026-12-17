@@ -4,6 +4,22 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-17
+
+### Added
+- **Alternates**: `WithAlternates(dir)` / `WithExtraObjectDirs` / Harness
+  `UseGitAlternates` — read blobs already committed in `.git/objects` instead
+  of duplicating them; writes always land in the snapshot store so snapshots
+  stay durable after git GC.
+- **Parallel hashing**: changed files are read+hashed with a bounded worker
+  pool (serial below 8 files); first error wins, context-cancellable.
+- **Replication sink**: `Sink.Replicate` mirrors objects and stream refs to a
+  second directory incrementally; `VerifySink` checks completeness.
+- **Packfiles**: `Store.Pack` consolidates loose objects into git-compatible
+  `pack-*.pack`/`pack-*.idx` past 512 loose objects (trailer SHA-1, CRC32s in
+  idx); the read path is pack-aware (loose → pack → alternates), and
+  `git verify-pack` validates the output.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added
