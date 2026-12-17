@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -511,11 +512,13 @@ func (s *Store) writeCommit(stream, tree, parent string, filesChanged int, bytes
 
 // CommitMeta carries parsed commit metadata.
 type CommitMeta struct {
-	Hash   string
-	Tree   string
-	Parent string
-	Stream string
-	Time   time.Time
+	Hash         string
+	Tree         string
+	Parent       string
+	Stream       string
+	Time         time.Time
+	FilesChanged int
+	BytesChanged int64
 }
 
 func readCommitMeta(dir, hash string) (*CommitMeta, error) {
@@ -561,6 +564,10 @@ func parseCommitPayload(hash string, framed []byte) (*CommitMeta, error) {
 			m.Parent = strings.TrimPrefix(line, "parent ")
 		case strings.HasPrefix(line, "Snapshot-Stream: "):
 			m.Stream = strings.TrimPrefix(line, "Snapshot-Stream: ")
+		case strings.HasPrefix(line, "Snapshot-Files-Changed: "):
+			m.FilesChanged, _ = strconv.Atoi(strings.TrimPrefix(line, "Snapshot-Files-Changed: "))
+		case strings.HasPrefix(line, "Snapshot-Bytes-Changed: "):
+			m.BytesChanged, _ = strconv.ParseInt(strings.TrimPrefix(line, "Snapshot-Bytes-Changed: "), 10, 64)
 		}
 	}
 	return m, nil
