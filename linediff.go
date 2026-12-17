@@ -66,11 +66,11 @@ type diffTrees struct {
 
 // loadDiffTrees reads both snapshot trees for a line diff.
 func (s *Store) loadDiffTrees(a, b string) (*diffTrees, error) {
-	ma, err := readCommitMeta(s.dir, a)
+	ma, err := s.readCommitMetaStore(a)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: resolve %s: %w", a, err)
 	}
-	mb, err := readCommitMeta(s.dir, b)
+	mb, err := s.readCommitMetaStore(b)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: resolve %s: %w", b, err)
 	}

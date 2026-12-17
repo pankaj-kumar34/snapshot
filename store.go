@@ -33,8 +33,9 @@ const (
 type Store struct {
 	dir     string // absolute path to the .snapshot directory
 	dur     Durability
-	maxFile int64    // per-file capture limit; 0 disables
-	altDirs []string // alternate object dirs (e.g. .git/objects) to read from
+	maxFile int64         // per-file capture limit; 0 disables
+	altDirs []string      // alternate object dirs (e.g. .git/objects) to read from
+	packs   []*packReader // lazily loaded packfile readers
 	lock    *flock
 	mu      sync.Mutex // guards per-stream writers map
 	writers map[string]*streamWriter

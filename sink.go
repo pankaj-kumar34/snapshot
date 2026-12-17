@@ -228,21 +228,11 @@ func (s *Sink) VerifySink(ctx context.Context, store *Store) (int, error) {
 		}
 		hash := strings.TrimSpace(string(data))
 		for hash != "" {
-			payload, err := os.ReadFile(objectPath(s.dir, hash))
+			m, err := s.readCommitMetaSink(hash)
 			if err != nil {
-				return checked, fmt.Errorf("sink missing commit %s: %w", hash, err)
+				return checked, fmt.Errorf("sink commit %s: %w", hash, err)
 			}
-			m, err := readCommitMeta(s.dir, hash)
-			if err != nil {
-				return checked, err
-			}
-			_ = payload
 			checked++
-			tree, err := os.ReadFile(objectPath(s.dir, m.Tree))
-			if err != nil {
-				return checked, fmt.Errorf("sink missing tree %s: %w", m.Tree, err)
-			}
-			_ = tree
 			entries, err := store.readTreeRecursive(m.Tree, "")
 			if err != nil {
 				return checked, err
@@ -257,4 +247,17 @@ func (s *Sink) VerifySink(ctx context.Context, store *Store) (int, error) {
 		}
 	}
 	return checked, nil
+}
+
+// readCommitMetaSink reads commit metadata from the sink's own objects.
+func (s *Sink) readCommitMetaSink(hash string) (*CommitMeta, error) {
+	data, err := os.ReadFile(objectPath(s.dir, hash))
+	if err != nil {
+		return nil, err
+	}
+	payload, err := decompress(data)
+	if err != nil {
+		return nil, err
+	}
+	return parseCommitPayload(hash, payload)
 }

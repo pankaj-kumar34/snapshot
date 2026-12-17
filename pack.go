@@ -1,0 +1,345 @@
+// IBM Confidential OCO Source Materials
+// event-notifications PID 5900AMC © Copyright IBM Corp. 2026
+// The source code for this program is not published or otherwise
+// divested of its trade secrets, irrespective of what has
+// been deposited with the U.S. Copyright Office.
+
+package snapshot
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"crypto/sha1" //nolint:gosec // SHA-1 mandated by the git packfile format
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// PackThreshold is the loose-object count that triggers packing.
+const PackThreshold = 512
+
+// packHeader is the git packfile magic.
+const packHeader = "PACK"
+
+// packObject types (git encoding; note delta types 6/7 are unsupported here).
+const (
+	packObjCommit = 1
+	packObjTree   = 2
+	packObjBlob   = 3
+)
+
+// packedObj is one object's placement in a packfile.
+type packedObj struct {
+	hash   string
+	kind   packObjType
+	offset uint64
+}
+
+// PackResult summarizes one Pack run.
+type PackResult struct {
+	PackFile      string // .pack path
+	IdxFile       string // .idx path
+	ObjectsPacked int
+	BytesPacked   int64
+}
+
+// Pack consolidates loose objects into a single git-compatible packfile
+// (with .idx index) and removes the packed loose objects. Objects written
+// afterwards remain loose until the next Pack. The pack is written
+// atomically (temp + rename) and its trailer is the SHA-1 of the content,
+// making it verifiable with `git verify-pack`.
+func (s *Store) Pack(ctx context.Context) (*PackResult, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	loose, err := s.listLooseObjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(loose) < PackThreshold {
+		return &PackResult{}, nil
+	}
+	res, err := s.writePack(loose)
+	if err != nil {
+		return nil, err
+	}
+	// remove now-packed loose objects
+	for _, hash := range loose {
+		if err := os.Remove(objectPath(s.dir, hash)); err != nil && !os.IsNotExist(err) {
+			return res, err
+		}
+	}
+	s.prunEmptyFanout()
+	s.mu.Lock()
+	s.packs = nil // force repack discovery on next read
+	s.mu.Unlock()
+	return res, nil
+}
+
+// listLooseObjects returns all loose object hashes, sorted (deterministic
+// pack ordering).
+func (s *Store) listLooseObjects(ctx context.Context) ([]string, error) {
+	objRoot := filepath.Join(s.dir, "objects")
+	var out []string
+	err := filepath.WalkDir(objRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".tmp") {
+			return nil
+		}
+		parent := filepath.Base(filepath.Dir(path))
+		hash := parent + d.Name()
+		if len(hash) == sha1HexLen {
+			out = append(out, hash)
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out, err
+}
+
+// writePack writes pack-<sha>.pack and pack-<sha>.idx atomically.
+func (s *Store) writePack(hashes []string) (*PackResult, error) {
+	var objs []packedObj
+	var buf bytes.Buffer
+
+	// header: "PACK" + version 2 + count
+	var header [12]byte
+	copy(header[0:4], packHeader)
+	binary.BigEndian.PutUint32(header[4:8], 2)
+	binary.BigEndian.PutUint32(header[8:12], uint32(len(hashes))) //nolint:gosec // count bounded
+	buf.Write(header[:])
+
+	for _, hash := range hashes {
+		data, err := os.ReadFile(objectPath(s.dir, hash))
+		if err != nil {
+			return nil, fmt.Errorf("snapshot: pack read %s: %w", hash, err)
+		}
+		kind, payload, err := parseLooseObject(data)
+		if err != nil {
+			return nil, fmt.Errorf("snapshot: pack parse %s: %w", hash, err)
+		}
+		offset := uint64(buf.Len()) //nolint:gosec // bounded by memory
+		if err := writePackedObject(&buf, kind, payload); err != nil {
+			return nil, err
+		}
+		objs = append(objs, packedObj{hash: hash, kind: kind, offset: offset})
+	}
+
+	// trailer: SHA-1 of everything above
+	sum := sha1.Sum(buf.Bytes()) //nolint:gosec // git pack trailer is SHA-1 by spec
+	buf.Write(sum[:])
+
+	packName := "pack-" + encodeHex(sum[:])
+	packPath := filepath.Join(s.dir, "objects", "pack", packName+".pack")
+	idxPath := filepath.Join(s.dir, "objects", "pack", packName+".idx")
+	if err := os.MkdirAll(filepath.Dir(packPath), dirPerm); err != nil {
+		return nil, err
+	}
+	if err := atomicWrite(packPath, buf.Bytes()); err != nil {
+		return nil, err
+	}
+
+	// index: sorted by hash, fanout table + entries + trailer
+	idx, err := buildPackIdx(objs, buf.Bytes(), sum)
+	if err != nil {
+		return nil, err
+	}
+	if err := atomicWrite(idxPath, idx); err != nil {
+		return nil, err
+	}
+	return &PackResult{
+		PackFile:      packPath,
+		IdxFile:       idxPath,
+		ObjectsPacked: len(objs),
+		BytesPacked:   int64(buf.Len()),
+	}, nil
+}
+
+// packObjType mirrors git pack object type codes.
+type packObjType byte
+
+// parseLooseObject decompresses a loose object file and returns its type
+// code and payload (header stripped).
+func parseLooseObject(raw []byte) (packObjType, []byte, error) {
+	payload, err := decompress(raw)
+	if err != nil {
+		return 0, nil, err
+	}
+	i := bytesIndexByte(payload, 0)
+	if i < 0 {
+		return 0, nil, errors.New("no header")
+	}
+	header := string(payload[:i])
+	var kind packObjType
+	switch {
+	case hasPrefix(header, "blob"):
+		kind = packObjBlob
+	case hasPrefix(header, "tree"):
+		kind = packObjTree
+	case hasPrefix(header, "commit"):
+		kind = packObjCommit
+	default:
+		return 0, nil, fmt.Errorf("unknown object kind %q", header)
+	}
+	return kind, payload[i+1:], nil
+}
+
+func hasPrefix(s, p string) bool { return len(s) >= len(p) && s[:len(p)] == p }
+
+// writePackedObject emits the type/size varint header + zlib payload.
+func writePackedObject(buf *bytes.Buffer, kind packObjType, payload []byte) error {
+	size := uint64(len(payload))
+	// first byte: MSB continuation, bits 6-4 type, bits 3-0 size low nibble
+	b := byte(kind<<packHeaderShift) | byte(size&packSizeLowMask)
+	size >>= 4
+	if size > 0 {
+		b |= 0x80
+	}
+	if err := buf.WriteByte(b); err != nil {
+		return err
+	}
+	for size > 0 {
+		nb := byte(size & packSizeContMask)
+		size >>= packSizeShift
+		if size > 0 {
+			nb |= 0x80
+		}
+		if err := buf.WriteByte(nb); err != nil {
+			return err
+		}
+	}
+	zw, err := zlib.NewWriterLevel(buf, zlib.BestSpeed)
+	if err != nil {
+		return err
+	}
+	if _, err := zw.Write(payload); err != nil {
+		zw.Close()
+		return err
+	}
+	return zw.Close()
+}
+
+// buildPackIdx constructs the v2 pack index: magic, fanout, sorted sha1s,
+// crc32s, offsets, pack checksum, idx checksum.
+func buildPackIdx(objs []packedObj, pack []byte, packSum [sha1RawLen]byte) ([]byte, error) {
+	// sort by hash
+	sort.Slice(objs, func(i, j int) bool { return objs[i].hash < objs[j].hash })
+
+	var idx bytes.Buffer
+	idx.WriteString("\xfftOc") // magic
+	var version [4]byte        // v2, big-endian
+	binary.BigEndian.PutUint32(version[:], 2)
+	idx.Write(version[:])
+	fanout := make([]uint32, packIdxFanoutCount)
+	for _, o := range objs {
+		fanout[hexNibble(o.hash[0])<<4|hexNibble(o.hash[1])]++
+	}
+	total := uint32(0)
+	for i := range fanout {
+		total += fanout[i]
+		fanout[i] = total
+	}
+	if err := writeUint32s(&idx, fanout); err != nil {
+		return nil, err
+	}
+	for _, o := range objs {
+		raw, err := decodeHex(o.hash)
+		if err != nil {
+			return nil, err
+		}
+		idx.Write(raw)
+	}
+	// crc32 of each object's byte range in the pack
+	crcs := make([]uint32, len(objs))
+	for i, o := range objs {
+		end := int64(len(pack) - sha1RawLen)
+		if i+1 < len(objs) {
+			end = int64(objs[i+1].offset) //nolint:gosec // bounded by pack size
+		}
+		crcs[i] = crc32.ChecksumIEEE(pack[o.offset:end])
+	}
+	if err := writeUint32s(&idx, crcs); err != nil {
+		return nil, err
+	}
+	offsets := make([]uint32, len(objs))
+	for i, o := range objs {
+		offsets[i] = uint32(o.offset) //nolint:gosec // pack size bounded by memory
+	}
+	if err := writeUint32s(&idx, offsets); err != nil {
+		return nil, err
+	}
+	idx.Write(packSum[:])
+	idxSum := sha1.Sum(idx.Bytes()) //nolint:gosec // idx trailer is SHA-1 by spec
+	idx.Write(idxSum[:])
+	return idx.Bytes(), nil
+}
+
+// atomicWrite writes data via temp file + rename.
+func atomicWrite(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// prunEmptyFanout removes now-empty two-hex fanout directories.
+func (s *Store) prunEmptyFanout() {
+	objRoot := filepath.Join(s.dir, "objects")
+	entries, err := os.ReadDir(objRoot)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() && len(e.Name()) == 2 {
+			_ = os.Remove(filepath.Join(objRoot, e.Name())) // only if empty
+		}
+	}
+}
+
+// hexNibble converts a hex digit character to its 4-bit value.
+func hexNibble(c byte) byte {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0'
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10
+	default:
+		return 0
+	}
+}
+
+// writeUint32s appends values big-endian, checking the writer's error.
+func writeUint32s(w *bytes.Buffer, vals []uint32) error {
+	for _, v := range vals {
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], v)
+		if _, err := w.Write(b[:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}

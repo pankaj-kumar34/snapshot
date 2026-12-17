@@ -49,7 +49,7 @@ func (s *Store) Log(ctx context.Context, stream string, limit int) ([]LogEntry, 
 		if limit > 0 && len(out) >= limit {
 			break
 		}
-		m, err := readCommitMeta(s.dir, hash)
+		m, err := s.readCommitMetaStore(hash)
 		if err != nil {
 			if os.IsNotExist(err) {
 				break // truncated history (GC'd); stop cleanly
@@ -80,11 +80,11 @@ func (s *Store) Diff(_ context.Context, a, b string) ([]DiffEntry, error) {
 	if err := s.checkOpen(); err != nil {
 		return nil, err
 	}
-	ma, err := readCommitMeta(s.dir, a)
+	ma, err := s.readCommitMetaStore(a)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: resolve %s: %w", a, err)
 	}
-	mb, err := readCommitMeta(s.dir, b)
+	mb, err := s.readCommitMetaStore(b)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: resolve %s: %w", b, err)
 	}
@@ -142,7 +142,7 @@ func (s *Store) Restore(ctx context.Context, id, target string, opts RestoreOpts
 	if strings.HasPrefix(absTarget, s.dir+string(filepath.Separator)) || absTarget == s.dir {
 		return errors.New("snapshot: refusing to restore into the store itself")
 	}
-	m, err := readCommitMeta(s.dir, id)
+	m, err := s.readCommitMetaStore(id)
 	if err != nil {
 		return fmt.Errorf("snapshot: resolve %s: %w", id, err)
 	}
@@ -236,7 +236,7 @@ func (s *Store) RestorePath(ctx context.Context, id, path, target string, opts R
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
-	m, err := readCommitMeta(s.dir, id)
+	m, err := s.readCommitMetaStore(id)
 	if err != nil {
 		return fmt.Errorf("snapshot: resolve %s: %w", id, err)
 	}

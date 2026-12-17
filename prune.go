@@ -109,7 +109,7 @@ func (s *Store) readChain(stream string) ([]*CommitMeta, error) {
 	seen := map[string]bool{}
 	for hash != "" && !seen[hash] {
 		seen[hash] = true
-		m, err := readCommitMeta(s.dir, hash)
+		m, err := s.readCommitMetaStore(hash)
 		if err != nil {
 			if os.IsNotExist(err) {
 				break

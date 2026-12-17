@@ -527,13 +527,30 @@ func readCommitMeta(dir, hash string) (*CommitMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Strip the "commit <size>\0" header.
+	return parseCommitPayload(hash, payload)
+}
+
+// readCommitMetaStore reads commit metadata through the pack-aware object
+// path (loose, then pack, then alternates).
+func (s *Store) readCommitMetaStore(hash string) (*CommitMeta, error) {
+	payload, err := s.readObject(hash)
+	if err != nil {
+		return nil, err
+	}
+	// readObject strips the "commit <size>\0" framing, so payload starts at
+	// the header lines.
+	return parseCommitPayload(hash, append([]byte("commit \x00"), payload...))
+}
+
+// parseCommitPayload decodes a full git-framed commit object.
+func parseCommitPayload(hash string, framed []byte) (*CommitMeta, error) {
+	payload := framed
 	i := bytesIndexByte(payload, 0)
-	if i < 0 {
-		return nil, fmt.Errorf("snapshot: corrupt commit %s", hash)
+	if i >= 0 {
+		payload = payload[i+1:]
 	}
 	m := &CommitMeta{Hash: hash, Time: time.Time{}}
-	for line := range strings.SplitSeq(string(payload[i+1:]), "\n") {
+	for line := range strings.SplitSeq(string(payload), "\n") {
 		if line == "" {
 			break
 		}

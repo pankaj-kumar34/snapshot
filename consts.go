@@ -36,6 +36,17 @@ const (
 	// defaultHashWorkers is the pool size cap (min with runtime.NumCPU).
 	defaultHashWorkers = 8
 
+	// git pack/idx format constants.
+	packIdxFanoutCount = 256  // fanout table entries in a v2 idx
+	packTypeMask       = 0x07 // object type bits in the pack header byte
+	packSizeLowMask    = 0x0f // size low nibble in the first header byte
+	packSizeContMask   = 0x7f // size continuation bits
+	packSizeContHigh   = 0x80 // size continuation marker bit
+	packHeaderShift    = 4    // type/size field shift in first header byte
+	packSizeShift      = 7    // varint continuation shift
+	packReadChunk      = 4096 // read buffer for inflating packed payloads
+	packSHA1Nib        = 0x78 // zlib magic first byte
+
 	// eventBufferSize bounds the harness event channel.
 	eventBufferSize = 64
 

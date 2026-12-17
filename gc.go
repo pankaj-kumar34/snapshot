@@ -91,7 +91,7 @@ func (s *Store) collectGCChains(ctx context.Context, streams []string) error {
 			if live[hash] {
 				break
 			}
-			m, err := readCommitMeta(s.dir, hash)
+			m, err := s.readCommitMetaStore(hash)
 			if err != nil {
 				if os.IsNotExist(err) {
 					break
@@ -118,7 +118,7 @@ func (s *Store) markReachable(ctx context.Context, streams []string) (map[string
 			return ctx.Err()
 		}
 		reachable[hash] = true
-		m, err := readCommitMeta(s.dir, hash)
+		m, err := s.readCommitMetaStore(hash)
 		if err != nil {
 			if os.IsNotExist(err) {
 				return nil
@@ -275,7 +275,7 @@ func (s *Store) Verify(ctx context.Context) (int, error) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		m, err := readCommitMeta(s.dir, hash)
+		m, err := s.readCommitMetaStore(hash)
 		if err != nil {
 			return fmt.Errorf("snapshot %s: %w", hash, err)
 		}
