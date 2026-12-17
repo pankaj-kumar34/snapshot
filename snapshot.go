@@ -401,15 +401,7 @@ func readEntriesParallel(ctx context.Context, root string, jobs []readJob) error
 		return nil
 	}
 	if len(jobs) < parallelHashThreshold {
-		for _, j := range jobs {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err := readEntry(root, j.e); err != nil {
-				return err
-			}
-		}
-		return nil
+		return readEntriesSerial(ctx, root, jobs)
 	}
 	workers := defaultHashWorkers
 	if n := runtime.NumCPU(); n < workers {
@@ -419,9 +411,7 @@ func readEntriesParallel(ctx context.Context, root string, jobs []readJob) error
 	errCh := make(chan error, 1)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := range work {
 				if ctx.Err() != nil {
 					continue // drain; error reported below
@@ -433,7 +423,7 @@ func readEntriesParallel(ctx context.Context, root string, jobs []readJob) error
 					}
 				}
 			}
-		}()
+		})
 	}
 	feedDone := make(chan struct{})
 	go func() {
@@ -477,8 +467,6 @@ func (s *Store) reuseOrCapture(e, o *Entry, existed bool, changed map[string]str
 	}
 	return true
 }
-
-
 
 // markDeletions records paths present before but absent now.
 func markDeletions(old, cur []Entry, changed map[string]struct{}) {
@@ -563,3 +551,16 @@ func readCommitMeta(dir, hash string) (*CommitMeta, error) {
 
 // streamWriter serialization is provided by mu; a wait method guards shutdown.
 var _ = sync.Mutex{}
+
+// readEntriesSerial processes jobs one at a time.
+func readEntriesSerial(ctx context.Context, root string, jobs []readJob) error {
+	for _, j := range jobs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := readEntry(root, j.e); err != nil {
+			return err
+		}
+	}
+	return nil
+}

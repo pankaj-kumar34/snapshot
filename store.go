@@ -31,7 +31,7 @@ const (
 // Store is a snapshot repository rooted at a .snapshot directory.
 // A Store is safe for concurrent use across different streams.
 type Store struct {
-	dir     string   // absolute path to the .snapshot directory
+	dir     string // absolute path to the .snapshot directory
 	dur     Durability
 	maxFile int64    // per-file capture limit; 0 disables
 	altDirs []string // alternate object dirs (e.g. .git/objects) to read from
