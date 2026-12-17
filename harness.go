@@ -62,6 +62,9 @@ type HarnessOptions struct {
 	NonBlocking bool
 	// MaxFileSize per-file capture limit (default 10MB, 0 = unlimited).
 	MaxFileSize int64
+	// UseGitAlternates reads blobs already committed in <worktree>/.git/objects
+	// instead of storing duplicates. Writes still go to the snapshot store.
+	UseGitAlternates bool
 }
 
 // NewHarness opens a store inside worktree and returns a ready Harness.
@@ -83,6 +86,11 @@ func NewHarness(worktree string, opts HarnessOptions) (*Harness, error) {
 	}
 	if opts.MaxFileSize != 0 {
 		o = append(o, WithMaxFileSize(opts.MaxFileSize))
+	}
+	if opts.UseGitAlternates {
+		if alt := autoAlternateDir(storeDir); alt != "" {
+			o = append(o, WithAlternates(alt))
+		}
 	}
 	store, err := Open(storeDir, o...)
 	if err != nil {

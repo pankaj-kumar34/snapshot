@@ -31,9 +31,10 @@ const (
 // Store is a snapshot repository rooted at a .snapshot directory.
 // A Store is safe for concurrent use across different streams.
 type Store struct {
-	dir     string // absolute path to the .snapshot directory
+	dir     string   // absolute path to the .snapshot directory
 	dur     Durability
-	maxFile int64 // per-file capture limit; 0 disables
+	maxFile int64    // per-file capture limit; 0 disables
+	altDirs []string // alternate object dirs (e.g. .git/objects) to read from
 	lock    *flock
 	mu      sync.Mutex // guards per-stream writers map
 	writers map[string]*streamWriter
@@ -66,7 +67,7 @@ func Open(dir string, opts ...Option) (*Store, error) {
 	}
 	return &Store{
 		dir: abs, dur: cfg.Durability, maxFile: cfg.MaxFileSize,
-		lock: fl, writers: map[string]*streamWriter{},
+		altDirs: cfg.AltDirs, lock: fl, writers: map[string]*streamWriter{},
 	}, nil
 }
 
@@ -120,6 +121,7 @@ type config struct {
 	Durability  Durability
 	NonBlocking bool // TryLock instead of blocking flock
 	MaxFileSize int64
+	AltDirs     []string // extra object directories to read from
 }
 
 func defaultConfig() *config {
@@ -138,3 +140,36 @@ func WithNonBlockingLock() Option { return func(c *config) error { c.NonBlocking
 // WithMaxFileSize sets the maximum file size captured in snapshots.
 // Files larger than this are skipped. 0 disables the limit.
 func WithMaxFileSize(n int64) Option { return func(c *config) error { c.MaxFileSize = n; return nil } }
+
+// WithAlternates enables reading objects from the repository's .git/objects
+// directory when present (auto-detected relative to the store's parent dir),
+// deduplicating blobs that are already committed in git. Writes always go to
+// the snapshot store, so snapshots stay durable even if git objects are
+// later pruned.
+func WithAlternates(gitObjectsDir string) Option {
+	return func(c *config) error {
+		if gitObjectsDir == "" {
+			return nil
+		}
+		c.AltDirs = append(c.AltDirs, gitObjectsDir)
+		return nil
+	}
+}
+
+// WithExtraObjectDirs registers additional read-only object directories
+// (git alternates style).
+func WithExtraObjectDirs(dirs ...string) Option {
+	return func(c *config) error {
+		c.AltDirs = append(c.AltDirs, dirs...)
+		return nil
+	}
+}
+
+// autoAlternateDir returns "<store>/../.git/objects" if it exists.
+func autoAlternateDir(storeDir string) string {
+	cand := filepath.Join(filepath.Dir(storeDir), ".git", "objects")
+	if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
+		return cand
+	}
+	return ""
+}

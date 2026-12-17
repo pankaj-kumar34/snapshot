@@ -32,6 +32,12 @@ func objectPath(dir, hash string) string {
 	return filepath.Join(dir, "objects", hash[:2], hash[2:])
 }
 
+// altObjectPath resolves hash inside an alternate objects dir, which is
+// already the "objects" root (e.g. .git/objects) — no extra "objects" segment.
+func altObjectPath(altDir, hash string) string {
+	return filepath.Join(altDir, hash[:2], hash[2:])
+}
+
 func gitHash(kind objectKind, data []byte) (string, error) {
 	//nolint:gosec // Git object IDs are SHA-1 by specification.
 	h := sha1.New()
@@ -49,10 +55,10 @@ func (s *Store) writeObject(kind objectKind, data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dst := objectPath(s.dir, hash)
-	if _, err := os.Stat(dst); err == nil {
-		return hash, nil // dedup
+	if s.objectExists(hash) {
+		return hash, nil // dedup: already in store or an alternate
 	}
+	dst := objectPath(s.dir, hash)
 	if err := os.MkdirAll(filepath.Dir(dst), dirPerm); err != nil {
 		return "", err
 	}
@@ -90,14 +96,26 @@ func (s *Store) writeObject(kind objectKind, data []byte) (string, error) {
 }
 
 // readObject loads and decompresses a loose object, returning its payload.
+// It looks in the snapshot store first, then in registered alternates
+// (e.g. the repository's .git/objects).
 func (s *Store) readObject(hash string) ([]byte, error) {
 	data, err := os.ReadFile(objectPath(s.dir, hash))
 	if err != nil {
-		return nil, err
+		for _, alt := range s.altDirs {
+			var altData []byte
+			altData, aerr := os.ReadFile(altObjectPath(alt, hash))
+			if aerr == nil {
+				data = altData
+				break
+			}
+		}
+		if data == nil {
+			return nil, err
+		}
 	}
-	out, err := decompress(data)
-	if err != nil {
-		return nil, err
+	out, derr := decompress(data)
+	if derr != nil {
+		return nil, derr
 	}
 	// Strip the "<kind> <size>\0" header (stored full git framing).
 	i := bytesIndexByte(out, 0)
@@ -105,6 +123,20 @@ func (s *Store) readObject(hash string) ([]byte, error) {
 		return nil, fmt.Errorf("snapshot: corrupt object %s", hash)
 	}
 	return out[i+1:], nil
+}
+
+// objectExists reports whether an object is present in the store or any
+// registered alternate.
+func (s *Store) objectExists(hash string) bool {
+	if _, err := os.Stat(objectPath(s.dir, hash)); err == nil {
+		return true
+	}
+	for _, alt := range s.altDirs {
+		if _, err := os.Stat(altObjectPath(alt, hash)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // bytesIndexByte returns the index of c in b, or -1; avoids string
