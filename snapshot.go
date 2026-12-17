@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -69,7 +70,7 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 	if err != nil {
 		return nil, err
 	}
-	changed, err := s.captureChanged(absRoot, oldEntries, newEntries)
+	changed, err := s.captureChanged(ctx, absRoot, oldEntries, newEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -338,24 +339,123 @@ func (sc *scanContext) handleSymlink(
 // assumed unchanged: their cached hash is reused without reading content.
 // It mutates newEntries in place, filling Hash (and Content for changed
 // files). Returns the set of changed paths.
-func (s *Store) captureChanged(root string, old, cur []Entry) (map[string]struct{}, error) {
+func (s *Store) captureChanged(ctx context.Context, root string, old, cur []Entry) (map[string]struct{}, error) {
 	oldByPath := make(map[string]Entry, len(old))
 	for _, e := range old {
 		oldByPath[e.Path] = e
 	}
 	changed := map[string]struct{}{}
+
+	// Partition: stat-cache hits are reused inline; the rest go to the pool.
+	var pending []readJob
 	for i := range cur {
 		e := &cur[i]
 		o, existed := oldByPath[e.Path]
 		if s.reuseOrCapture(e, &o, existed, changed) {
 			continue
 		}
-		if err := s.readFileEntry(root, e, &o, existed, changed); err != nil {
-			return nil, err
+		pending = append(pending, readJob{e: e, o: o, existed: existed})
+	}
+	if err := readEntriesParallel(ctx, root, pending); err != nil {
+		return nil, err
+	}
+	for _, job := range pending {
+		e := job.e
+		if !job.existed || job.o.Hash != e.Hash || job.o.Mode != e.Mode {
+			changed[e.Path] = struct{}{}
 		}
 	}
 	markDeletions(old, cur, changed)
 	return changed, nil
+}
+
+// readJob pairs a pending entry with its previous state.
+type readJob struct {
+	e       *Entry
+	o       Entry
+	existed bool
+}
+
+// readEntry reads + hashes one file into the entry; content is retained in
+// memory for the blob-write phase.
+func readEntry(root string, e *Entry) error {
+	full := filepath.Join(root, filepath.FromSlash(e.Path))
+	data, err := os.ReadFile(full)
+	if err != nil {
+		return fmt.Errorf("snapshot: read %s: %w", e.Path, err)
+	}
+	hash, err := gitHash(kindBlob, data)
+	if err != nil {
+		return err
+	}
+	e.Hash = hash
+	e.Content = data
+	return nil
+}
+
+// readEntriesParallel reads+hashes entries with a bounded worker pool.
+// Small batches run serially (pool overhead dominates below ~8 files).
+// On error or cancellation the pool drains and the first error wins.
+func readEntriesParallel(ctx context.Context, root string, jobs []readJob) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	if len(jobs) < parallelHashThreshold {
+		for _, j := range jobs {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err := readEntry(root, j.e); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	workers := defaultHashWorkers
+	if n := runtime.NumCPU(); n < workers {
+		workers = n
+	}
+	work := make(chan readJob)
+	errCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range work {
+				if ctx.Err() != nil {
+					continue // drain; error reported below
+				}
+				if err := readEntry(root, j.e); err != nil {
+					select {
+					case errCh <- err:
+					default:
+					}
+				}
+			}
+		}()
+	}
+	feedDone := make(chan struct{})
+	go func() {
+		defer close(feedDone)
+		for _, j := range jobs {
+			select {
+			case work <- j:
+			case <-ctx.Done():
+				close(work)
+				return
+			}
+		}
+		close(work)
+	}()
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		return err
+	default:
+	}
+	<-feedDone
+	return ctx.Err()
 }
 
 // reuseOrCapture short-circuits symlinks and stat-cache hits; returns true
@@ -378,25 +478,7 @@ func (s *Store) reuseOrCapture(e, o *Entry, existed bool, changed map[string]str
 	return true
 }
 
-// readFileEntry reads + hashes one file and records it as changed when it
-// differs from the previous capture.
-func (s *Store) readFileEntry(root string, e, o *Entry, existed bool, changed map[string]struct{}) error {
-	full := filepath.Join(root, filepath.FromSlash(e.Path))
-	data, err := os.ReadFile(full)
-	if err != nil {
-		return fmt.Errorf("snapshot: read %s: %w", e.Path, err)
-	}
-	hash, err := gitHash(kindBlob, data)
-	if err != nil {
-		return err
-	}
-	e.Hash = hash
-	e.Content = data
-	if !existed || o.Hash != hash || o.Mode != e.Mode {
-		changed[e.Path] = struct{}{}
-	}
-	return nil
-}
+
 
 // markDeletions records paths present before but absent now.
 func markDeletions(old, cur []Entry, changed map[string]struct{}) {

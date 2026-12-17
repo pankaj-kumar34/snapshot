@@ -30,6 +30,12 @@ const (
 	// defaultMaxFileSize is the per-file capture limit (10MB).
 	defaultMaxFileSize = 10 << 20
 
+	// parallelHashThreshold is the minimum batch size before the read+hash
+	// worker pool engages; below it serial is faster.
+	parallelHashThreshold = 8
+	// defaultHashWorkers is the pool size cap (min with runtime.NumCPU).
+	defaultHashWorkers = 8
+
 	// eventBufferSize bounds the harness event channel.
 	eventBufferSize = 64
 
