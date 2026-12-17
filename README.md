@@ -25,7 +25,7 @@ This library exists because [locsnap](https://github.com/patriceckhart/locsnap) 
 ## Install
 
 ```
-go get github.com/pankajkumar/snapshot
+go get github.com/pankaj-kumar34/snapshot
 ```
 
 ## Usage

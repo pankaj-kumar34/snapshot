@@ -45,4 +45,4 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - CI: test matrix (linux/mac/windows, race), golangci-lint v2, 6-target
   cross-compile, coverage gate ≥ 70%.
 
-[0.1.0]: https://github.com/pankajkumar/snapshot/releases/tag/v0.1.0
+[0.1.0]: https://github.com/pankaj-kumar34/snapshot/releases/tag/v0.1.0

@@ -1,4 +1,4 @@
-module github.com/pankajkumar/snapshot
+module github.com/pankaj-kumar34/snapshot
 
 go 1.26.0
 
