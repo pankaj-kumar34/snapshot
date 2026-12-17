@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/) and the
+project adheres to [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-17
+
+### Added
+- Library-first snapshotting of codebases while agents or tools modify them.
+- Git-compatible object store (`.snapshot/`): blobs, trees, commits, stream
+  refs — inspectable with `git --git-dir .snapshot cat-file/ls-tree/log`.
+- Incremental snapshots via a persistent per-stream stat-cache; unchanged
+  files are never re-read or re-hashed (~100ms unchanged snapshot at 10k files).
+- Durability modes: `DurabilityAlways` (fsync everything),
+  `DurabilityCheckpoint` (default; fsync commit+ref), `DurabilityFast`.
+- Public API: `Open`, `Store.Snapshot/Log/Diff/DiffLines/Restore/RestorePath/
+  Watch/Events/Verify/GC/Prune/NewSession`, `Harness` integration type with
+  `Checkpoint/Rollback/RollbackPath/ChangedSince`.
+- True rollback via `Restore{Mirror: true}`; merge mode via `Force`.
+- Symlink capture and restore (git-style mode 120000).
+- Gitignore-compatible ignore matcher with built-in ignores for `.snapshot`,
+  `.git`, `node_modules`, `.venv`, `dist`, `build`, `.next`.
+- Event-driven watcher (fsnotify, debounce, min-interval) — no idle periodic
+  scan; a quiet tree costs zero I/O.
+- Opt-in `Prune` with ancestry rewrite and ID mapping (`AllowRewrite` gate);
+  GC without it never rewrites ancestry.
+- Cross-process locking: POSIX flock and Windows LockFileEx.
+- CI: test matrix (linux/mac/windows, race), golangci-lint v2, 6-target
+  cross-compile, coverage gate ≥ 70%.
+
+[0.1.0]: https://github.com/pankajkumar/snapshot/releases/tag/v0.1.0

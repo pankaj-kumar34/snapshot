@@ -1,0 +1,175 @@
+// IBM Confidential OCO Source Materials
+// event-notifications PID 5900AMC Â© Copyright IBM Corp. 2026
+// The source code for this program is not published or otherwise
+// divested of its trade secrets, irrespective of what has
+// been deposited with the U.S. Copyright Office.
+
+package snapshot
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+)
+
+// EventKind classifies store events for harness integration.
+type EventKind string
+
+const (
+	EventSnapshotCommitted EventKind = "committed"
+	EventSnapshotFailed    EventKind = "failed"
+	EventNothingChanged    EventKind = "unchanged"
+	EventWatcherError      EventKind = "watcher-error"
+)
+
+// Event is emitted on the store's event channel.
+type Event struct {
+	Kind     EventKind
+	Stream   string
+	Commit   string
+	Err      error
+	Duration time.Duration
+}
+
+// Events returns a channel receiving store events. The channel is created on
+// first call and shared; it is closed when the Store is closed.
+func (s *Store) Events() <-chan Event {
+	s.evOnce.Do(func() {
+		s.evCh = make(chan Event, eventBufferSize)
+	})
+	return s.evCh
+}
+
+func (s *Store) emit(e Event) {
+	s.evOnce.Do(func() { s.evCh = make(chan Event, eventBufferSize) })
+	select {
+	case s.evCh <- e:
+	default: // drop on overflow; harnesses must not depend on every event
+	}
+}
+
+// WatchOpts configures a background watcher for one stream.
+type WatchOpts struct {
+	// Debounce quiet period after the last fs event before snapshotting.
+	// Default 200ms.
+	Debounce time.Duration
+	// MinInterval between snapshots even under sustained writes. Default 1s.
+	MinInterval time.Duration
+}
+
+// Watch drives explicit checkpoints for stream/root whenever the tree
+// changes. It emits events and blocks until ctx is canceled. Unlike
+// polling watchers there is NO idle periodic scan: a quiet tree costs zero.
+func (s *Store) Watch(ctx context.Context, stream, root string, opts WatchOpts) error {
+	if opts.Debounce <= 0 {
+		opts.Debounce = defaultDebounce
+	}
+	if opts.MinInterval <= 0 {
+		opts.MinInterval = time.Second
+	}
+	w, err := fsnotify.NewWatcher()
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+
+	ign := loadIgnore(root)
+	if err := addRecursive(w, root, ign, root); err != nil {
+		return err
+	}
+
+	s.emit(Event{Kind: EventNothingChanged, Stream: stream})
+
+	timer := time.NewTimer(opts.Debounce)
+	if !timer.Stop() {
+		<-timer.C
+	}
+
+	return s.watchLoop(ctx, stream, root, opts, w, &watchState{timer: timer, ign: ign, first: true})
+}
+
+// watchState carries mutable watch-loop state.
+type watchState struct {
+	mu       sync.Mutex
+	timer    *time.Timer
+	lastSnap time.Time
+	first    bool
+	ign      *ignoreMatcher
+}
+
+// addRecursive registers all non-ignored directories under root with the
+// watcher.
+func addRecursive(w *fsnotify.Watcher, _ string, ign *ignoreMatcher, sub string) error {
+	return walkDirs(sub, ign, func(dir string) error {
+		return w.Add(dir)
+	})
+}
+
+// handleEvent processes one fs event and reschedules the debounce timer.
+func (s *Store) handleEvent(
+	ev fsnotify.Event, stream, root string, w *fsnotify.Watcher, st *watchState, opts WatchOpts,
+) {
+	if ev.Op&fsnotify.Create != 0 {
+		st.ign = loadIgnore(root)
+		if isDir(ev.Name) {
+			if err := addRecursive(w, root, st.ign, ev.Name); err != nil {
+				s.emit(Event{Kind: EventWatcherError, Stream: stream, Err: err})
+			}
+		}
+	}
+	if ev.Name != "" && st.ign.Match(relSlash(root, ev.Name), isDir(ev.Name)) {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.timer.Stop() {
+		select {
+		case <-st.timer.C:
+		default:
+		}
+	}
+	// enforce min interval: if last snapshot too recent, delay
+	d := opts.Debounce
+	if since := time.Since(st.lastSnap); !st.first && since < opts.MinInterval {
+		d = opts.MinInterval - since
+	}
+	st.timer.Reset(d)
+}
+
+// watchLoop runs the select loop until ctx is canceled or the watcher dies.
+func (s *Store) watchLoop(
+	ctx context.Context, stream, root string, opts WatchOpts, w *fsnotify.Watcher, st *watchState,
+) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case ev, ok := <-w.Events:
+			if !ok {
+				return nil
+			}
+			s.handleEvent(ev, stream, root, w, st, opts)
+		case err, ok := <-w.Errors:
+			if !ok {
+				return nil
+			}
+			s.emit(Event{Kind: EventWatcherError, Stream: stream, Err: err})
+		case <-st.timer.C:
+			res, err := s.Snapshot(ctx, stream, root)
+			st.mu.Lock()
+			st.lastSnap = time.Now()
+			st.first = false
+			st.mu.Unlock()
+			if err != nil {
+				s.emit(Event{Kind: EventSnapshotFailed, Stream: stream, Err: err})
+				continue
+			}
+			if res.Commit == "" {
+				continue
+			}
+			s.emit(Event{Kind: EventSnapshotCommitted, Stream: stream, Commit: res.Commit, Duration: res.Duration})
+		}
+	}
+}

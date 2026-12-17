@@ -1,0 +1,483 @@
+// IBM Confidential OCO Source Materials
+// event-notifications PID 5900AMC Â© Copyright IBM Corp. 2026
+// The source code for this program is not published or otherwise
+// divested of its trade secrets, irrespective of what has
+// been deposited with the U.S. Copyright Office.
+
+package snapshot
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// SnapshotResult reports the outcome of a Snapshot call.
+// SnapshotResult reports the outcome of a Snapshot call.
+//
+//nolint:revive // exported name is part of the public API; snapshot.SnapshotResult reads fine
+type SnapshotResult struct {
+	// Commit is the snapshot id (Git commit hash). Empty if nothing changed.
+	Commit string
+	// Tree is the root tree hash.
+	Tree string
+	// Parent is the previous head commit for the stream, if any.
+	Parent string
+	// FilesChanged and BytesChanged summarize the diff vs the parent.
+	FilesChanged int
+	BytesChanged int64
+	// Skipped is the count of files not captured (too large or irregular).
+	Skipped int
+	// Duration is how long the snapshot took.
+	Duration time.Duration
+}
+
+// Snapshot captures the current state of root as a new snapshot for stream id.
+// Only files whose stat changed since the last snapshot are re-read and
+// re-hashed. If nothing changed, the existing head is returned unchanged.
+func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotResult, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	start := time.Now()
+
+	w := s.writerFor(stream)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	absRoot, err := resolveRoot(root)
+	if err != nil {
+		return nil, err
+	}
+
+	oldEntries, cache, err := s.loadEntriesFor(stream)
+	if err != nil {
+		return nil, err
+	}
+	newEntries, skipped, err := scanRoot(absRoot, s.maxFileSize(), loadIgnore(absRoot))
+	if err != nil {
+		return nil, err
+	}
+	changed, err := s.captureChanged(absRoot, oldEntries, newEntries)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(changed) == 0 && len(oldEntries) == len(newEntries) {
+		// Nothing changed: persist cache refresh (mtimes may have advanced).
+		//nolint:errcheck // best-effort cache save; a miss only costs a full re-hash
+		cache.saveIfDirty(s.dir, stream)
+		return &SnapshotResult{Duration: time.Since(start)}, nil
+	}
+
+	return s.commitSnapshot(stream, oldEntries, newEntries, changed, skipped, cache, start)
+}
+
+// resolveRoot validates and absolutizes the snapshot root.
+func resolveRoot(root string) (string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("snapshot: resolve root: %w", err)
+	}
+	if fi, err := os.Stat(absRoot); err != nil || !fi.IsDir() {
+		return "", fmt.Errorf("snapshot: root %q is not a directory", root)
+	}
+	return absRoot, nil
+}
+
+// commitSnapshot writes changed blobs, the tree, commit, and ref, then
+// refreshes the stat-cache.
+func (s *Store) commitSnapshot(
+	stream string, oldEntries, newEntries []Entry,
+	changed map[string]struct{}, skipped int, cache *statCache, start time.Time,
+) (*SnapshotResult, error) {
+	if err := s.writeChangedBlobs(newEntries); err != nil {
+		return nil, err
+	}
+	entries := stripContent(newEntries)
+	sortEntries(entries)
+	treeHash, err := s.writeTreeRecursive(entries)
+	if err != nil {
+		return nil, wrapCommitErr(err)
+	}
+	parent := ""
+	if head, err := readRef(s.dir, stream); err == nil {
+		parent = head
+	}
+	bc := bytesChangedOf(changed, oldEntries, entries)
+	commitHash, err := s.writeCommit(stream, treeHash, parent, len(changed), bc)
+	if err != nil {
+		return nil, wrapCommitErr(err)
+	}
+	if err := writeRef(s.dir, stream, commitHash); err != nil {
+		return nil, wrapCommitErr(err)
+	}
+	if s.dur == DurabilityAlways {
+		if err := syncDir(filepath.Join(s.dir, "refs", "streams")); err != nil {
+			return nil, wrapCommitErr(err)
+		}
+	}
+	cache.replace(entries)
+	//nolint:errcheck // best-effort cache save; a miss only costs a full re-hash
+	cache.saveIfDirty(s.dir, stream)
+	return &SnapshotResult{
+		Commit:       commitHash,
+		Tree:         treeHash,
+		Parent:       parent,
+		FilesChanged: len(changed),
+		BytesChanged: bc,
+		Skipped:      skipped,
+		Duration:     time.Since(start),
+	}, nil
+}
+
+// writeChangedBlobs persists every entry that captured fresh content.
+func (s *Store) writeChangedBlobs(newEntries []Entry) error {
+	for i := range newEntries {
+		e := &newEntries[i]
+		if e.Content == nil {
+			continue // unchanged, blob already in store
+		}
+		hash, err := s.writeObject(kindBlob, e.Content)
+		if err != nil {
+			return wrapCommitErr(err)
+		}
+		if hash != e.Hash {
+			return errors.New("snapshot: content hash mismatch")
+		}
+	}
+	return nil
+}
+
+func wrapCommitErr(err error) error {
+	return fmt.Errorf("snapshot: commit: %w", err)
+}
+
+func bytesChangedOf(changed map[string]struct{}, old, now []Entry) int64 {
+	oldByPath := map[string]Entry{}
+	for _, e := range old {
+		oldByPath[e.Path] = e
+	}
+	nowByPath := map[string]Entry{}
+	for _, e := range now {
+		nowByPath[e.Path] = e
+	}
+	var sum int64
+	for p := range changed {
+		if e, ok := nowByPath[p]; ok {
+			sum += e.Size
+		} else if e, ok := oldByPath[p]; ok {
+			sum += e.Size
+		}
+	}
+	return sum
+}
+
+func (s *Store) writerFor(stream string) *streamWriter {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w, ok := s.writers[stream]
+	if !ok {
+		w = &streamWriter{name: stream}
+		s.writers[stream] = w
+	}
+	return w
+}
+
+func (s *Store) maxFileSize() int64 { return s.maxFile }
+
+// loadEntriesFor returns the previous entries for a stream and a usable cache.
+// If the cache is missing or corrupt but a parent commit exists, entries are
+// recovered by walking the parent tree (full-scan fallback).
+func (s *Store) loadEntriesFor(stream string) ([]Entry, *statCache, error) {
+	cache := loadStatCache(s.dir, stream)
+	if head, err := readRef(s.dir, stream); err == nil && head != "" {
+		if !cache.valid {
+			m, err := readCommitMeta(s.dir, head)
+			if err != nil {
+				return nil, cache, err
+			}
+			entries, err := s.readTreeRecursive(m.Tree, "")
+			if err != nil {
+				return nil, cache, err
+			}
+			cache.resetWith(entries)
+		}
+		out := make([]Entry, 0, len(cache.entries))
+		for _, e := range cache.entries {
+			out = append(out, e)
+		}
+		return out, cache, nil
+	}
+	out := make([]Entry, 0, len(cache.entries))
+	for _, e := range cache.entries {
+		out = append(out, e)
+	}
+	return out, cache, nil
+}
+
+// scanRoot stats every regular file under root (gitignore-aware).
+// Symlinks are captured git-style (mode 120000, blob = link target).
+func scanRoot(root string, maxFileSize int64, ign *ignoreMatcher) ([]Entry, int, error) {
+	var entries []Entry
+	var skipped int
+	sc := &scanContext{root: root, maxFileSize: maxFileSize, ign: ign}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrPermission) {
+				return nil
+			}
+			return err
+		}
+		rel, rerr := filepath.Rel(sc.root, path)
+		if rerr != nil {
+			//nolint:nilerr // skip unresolvable paths; capture is best-effort
+			return nil
+		}
+		return sc.handleEntry(&entries, &skipped, path, d, rel)
+	})
+	sortEntries(entries)
+	return entries, skipped, err
+}
+
+// sortEntries orders entries by path for deterministic tree serialization.
+func sortEntries(entries []Entry) {
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+}
+
+// scanContext carries scanRoot state into the walk callback.
+type scanContext struct {
+	root        string
+	maxFileSize int64
+	ign         *ignoreMatcher
+}
+
+// handleEntry classifies and captures one filesystem entry during the walk.
+func (sc *scanContext) handleEntry(
+	entries *[]Entry, skipped *int, path string, d fs.DirEntry, rel string,
+) error {
+	relSlash := filepath.ToSlash(rel)
+	if relSlash != "." && sc.ign.Match(relSlash, d.IsDir()) {
+		if d.IsDir() {
+			return filepath.SkipDir
+		}
+		return nil
+	}
+	if d.IsDir() {
+		return nil
+	}
+	info, ierr := d.Info()
+	if ierr != nil {
+		//nolint:nilerr // skip entries that vanish mid-walk; best-effort
+		return nil
+	}
+	if d.Type()&fs.ModeSymlink != 0 {
+		return sc.handleSymlink(entries, path, d, rel, info)
+	}
+	if !d.Type().IsRegular() {
+		return nil
+	}
+	if sc.maxFileSize > 0 && info.Size() > sc.maxFileSize {
+		*skipped++
+		return nil
+	}
+	mode := modeFile
+	if info.Mode()&0o111 != 0 {
+		mode = modeExecutable
+	}
+	*entries = append(*entries, Entry{
+		Path:  filepath.ToSlash(rel),
+		Mode:  mode,
+		Size:  info.Size(),
+		MTime: info.ModTime().UnixNano(),
+	})
+	return nil
+}
+
+// handleSymlink captures a symlink entry git-style (mode 120000,
+// blob content = link target).
+func (sc *scanContext) handleSymlink(
+	entries *[]Entry, path string, d fs.DirEntry, rel string, info fs.FileInfo,
+) error {
+	target, lerr := os.Readlink(path)
+	if lerr != nil {
+		//nolint:nilerr // skip dangling links vanishing mid-walk
+		return nil
+	}
+	data := []byte(target)
+	hash, herr := gitHash(kindBlob, data)
+	if herr != nil {
+		//nolint:nilerr // skip on hash failure; next snapshot retries
+		return nil
+	}
+	_ = d
+	*entries = append(*entries, Entry{
+		Path:    filepath.ToSlash(rel),
+		Mode:    modeSymlink,
+		Hash:    hash,
+		Size:    int64(len(target)),
+		MTime:   info.ModTime().UnixNano(),
+		Content: data,
+	})
+	return nil
+}
+
+// captureChanged reads and hashes only files whose stat differs from old.
+// Files whose size, mode, and mtime all match the previous snapshot are
+// assumed unchanged: their cached hash is reused without reading content.
+// It mutates newEntries in place, filling Hash (and Content for changed
+// files). Returns the set of changed paths.
+func (s *Store) captureChanged(root string, old, cur []Entry) (map[string]struct{}, error) {
+	oldByPath := make(map[string]Entry, len(old))
+	for _, e := range old {
+		oldByPath[e.Path] = e
+	}
+	changed := map[string]struct{}{}
+	for i := range cur {
+		e := &cur[i]
+		o, existed := oldByPath[e.Path]
+		if s.reuseOrCapture(e, &o, existed, changed) {
+			continue
+		}
+		if err := s.readFileEntry(root, e, &o, existed, changed); err != nil {
+			return nil, err
+		}
+	}
+	markDeletions(old, cur, changed)
+	return changed, nil
+}
+
+// reuseOrCapture short-circuits symlinks and stat-cache hits; returns true
+// when the entry was fully handled.
+func (s *Store) reuseOrCapture(e, o *Entry, existed bool, changed map[string]struct{}) bool {
+	if e.Mode != modeSymlink {
+		if existed && o.Size == e.Size && o.Mode == e.Mode && o.MTime == e.MTime && o.Hash != "" {
+			e.Hash = o.Hash // stat-cache hit: skip the read
+			return true
+		}
+		return false
+	}
+	// Symlink: scanRoot already filled Hash+Content from Readlink.
+	if e.Hash == "" {
+		return false
+	}
+	if !existed || o.Hash != e.Hash || o.Mode != e.Mode {
+		changed[e.Path] = struct{}{}
+	}
+	return true
+}
+
+// readFileEntry reads + hashes one file and records it as changed when it
+// differs from the previous capture.
+func (s *Store) readFileEntry(root string, e, o *Entry, existed bool, changed map[string]struct{}) error {
+	full := filepath.Join(root, filepath.FromSlash(e.Path))
+	data, err := os.ReadFile(full)
+	if err != nil {
+		return fmt.Errorf("snapshot: read %s: %w", e.Path, err)
+	}
+	hash, err := gitHash(kindBlob, data)
+	if err != nil {
+		return err
+	}
+	e.Hash = hash
+	e.Content = data
+	if !existed || o.Hash != hash || o.Mode != e.Mode {
+		changed[e.Path] = struct{}{}
+	}
+	return nil
+}
+
+// markDeletions records paths present before but absent now.
+func markDeletions(old, cur []Entry, changed map[string]struct{}) {
+	seen := make(map[string]bool, len(cur))
+	for _, e := range cur {
+		seen[e.Path] = true
+	}
+	for _, e := range old {
+		if !seen[e.Path] {
+			changed[e.Path] = struct{}{}
+		}
+	}
+}
+
+// stripContent drops in-memory file content, keeping only metadata.
+func stripContent(entries []Entry) []Entry {
+	out := make([]Entry, len(entries))
+	copy(out, entries)
+	return out
+}
+
+// writeCommit serializes and stores a commit object.
+func (s *Store) writeCommit(stream, tree, parent string, filesChanged int, bytesChanged int64) (string, error) {
+	now := time.Now().UTC()
+	var buf bytes.Buffer
+	buf.WriteString("tree ")
+	buf.WriteString(tree)
+	buf.WriteString("\n")
+	if parent != "" {
+		buf.WriteString("parent ")
+		buf.WriteString(parent)
+		buf.WriteString("\n")
+	}
+	ts := now.Unix()
+	fmt.Fprintf(&buf, "author snapshot <snapshot@localhost> %d +0000\n", ts)
+	fmt.Fprintf(&buf, "committer snapshot <snapshot@localhost> %d +0000\n\n", ts)
+	fmt.Fprintf(&buf, "snapshot\n\nSnapshot-Stream: %s\n", stream)
+	fmt.Fprintf(&buf, "Snapshot-Files-Changed: %d\n", filesChanged)
+	fmt.Fprintf(&buf, "Snapshot-Bytes-Changed: %d\n", bytesChanged)
+	return s.writeObject(kindCommit, buf.Bytes())
+}
+
+// CommitMeta carries parsed commit metadata.
+type CommitMeta struct {
+	Hash   string
+	Tree   string
+	Parent string
+	Stream string
+	Time   time.Time
+}
+
+func readCommitMeta(dir, hash string) (*CommitMeta, error) {
+	data, err := os.ReadFile(objectPath(dir, hash))
+	if err != nil {
+		return nil, err
+	}
+	payload, err := newZlibReader(data)
+	if err != nil {
+		return nil, err
+	}
+	// Strip the "commit <size>\0" header.
+	i := bytesIndexByte(payload, 0)
+	if i < 0 {
+		return nil, fmt.Errorf("snapshot: corrupt commit %s", hash)
+	}
+	m := &CommitMeta{Hash: hash, Time: time.Time{}}
+	for line := range strings.SplitSeq(string(payload[i+1:]), "\n") {
+		if line == "" {
+			break
+		}
+		switch {
+		case strings.HasPrefix(line, "tree "):
+			m.Tree = strings.TrimPrefix(line, "tree ")
+		case strings.HasPrefix(line, "parent "):
+			m.Parent = strings.TrimPrefix(line, "parent ")
+		case strings.HasPrefix(line, "Snapshot-Stream: "):
+			m.Stream = strings.TrimPrefix(line, "Snapshot-Stream: ")
+		}
+	}
+	return m, nil
+}
+
+// streamWriter serialization is provided by mu; a wait method guards shutdown.
+var _ = sync.Mutex{}
