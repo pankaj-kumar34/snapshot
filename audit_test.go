@@ -1,7 +1,9 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -161,5 +163,78 @@ func TestOpenWritesGitHead(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(dir, "HEAD"))
 	if err != nil || string(b) != "ref: refs/streams/main\n" {
 		t.Fatalf("HEAD = %q, %v", b, err)
+	}
+}
+
+func verifyFixture(t *testing.T) (*Store, string, []string) {
+	t.Helper()
+	s, work := testStore(t)
+	var commits []string
+	writeFile(t, work, "d/sub/a.txt", "one")
+	writeFile(t, work, "b.txt", "keep")
+	for _, body := range []string{"one", "two", "three"} {
+		writeFile(t, work, "d/sub/a.txt", body)
+		r, err := s.Snapshot(context.Background(), "main", work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commits = append(commits, r.Commit)
+	}
+	return s, work, commits
+}
+
+func TestVerifyChecksOlderSnapshots(t *testing.T) {
+	s, _, commits := verifyFixture(t)
+	old, _ := s.readCommitMetaStore(commits[0])
+	entries, _ := s.readTreeRecursive(old.Tree)
+	for _, e := range entries {
+		if e.Path == "d/sub/a.txt" {
+			if err := os.WriteFile(objectPath(s.dir, e.Hash), []byte("garbage"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := s.Verify(context.Background()); err == nil {
+		t.Fatal("expected corruption in an older snapshot to be detected")
+	}
+}
+
+func TestVerifyChecksSubtrees(t *testing.T) {
+	s, _, commits := verifyFixture(t)
+	head, _ := s.readCommitMetaStore(commits[2])
+	root, _ := s.readObject(head.Tree)
+	// find the "d" subtree hash in the root tree
+	i := bytes.Index(root, []byte("d\x00"))
+	if i < 0 {
+		t.Fatal("no d entry")
+	}
+	sub := encodeHex(root[i+2 : i+2+sha1RawLen])
+	if err := os.WriteFile(objectPath(s.dir, sub), []byte("garbage"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Verify(context.Background()); err == nil {
+		t.Fatal("expected sub-tree corruption to be detected")
+	}
+}
+
+func TestVerifyPassesAfterPack(t *testing.T) {
+	s, work := testStore(t)
+	for i := 0; i < 600; i++ {
+		writeFile(t, work, fmt.Sprintf("f%03d.txt", i), fmt.Sprintf("content %d", i))
+	}
+	if _, err := s.Snapshot(context.Background(), "main", work); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Verify(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, err := s.Pack(context.Background())
+	if err != nil || pr.ObjectsPacked == 0 {
+		t.Fatalf("pack: %+v %v", pr, err)
+	}
+	after, err := s.Verify(context.Background())
+	if err != nil || after != before {
+		t.Fatalf("verify after pack: n=%d (before %d) err=%v", after, before, err)
 	}
 }

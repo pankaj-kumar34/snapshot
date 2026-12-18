@@ -250,8 +250,10 @@ func listStreams(dir string) ([]string, error) {
 	return out, nil
 }
 
-// Verify checks every reachable object exists and hashes correctly.
-// Returns the number of objects checked and the first error found.
+// Verify checks every object reachable from every stream (the full parent
+// chain, every tree and every blob) exists and hashes correctly. Objects may
+// be loose, packed or in an alternate. Returns the number of objects checked
+// and the first error found.
 func (s *Store) Verify(ctx context.Context) (int, error) {
 	if err := s.checkOpen(); err != nil {
 		return 0, err
@@ -260,68 +262,94 @@ func (s *Store) Verify(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	reachable := map[string]bool{}
-	var visit = func(hash string) error {
-		if hash == "" || reachable[hash] {
+	seen := map[string]bool{}
+	for _, stream := range streams {
+		head, err := readRef(s.dir, stream)
+		if err != nil || head == "" {
+			continue
+		}
+		if err := s.verifyChain(ctx, head, seen); err != nil {
+			return len(seen), err
+		}
+	}
+	return len(seen), nil
+}
+
+// verifyChain verifies a commit and all its ancestors. A missing ancestor is
+// treated as truncated (pruned) history, but the starting head must exist.
+func (s *Store) verifyChain(ctx context.Context, head string, seen map[string]bool) error {
+	for hash, first := head, true; hash != "" && !seen[hash]; first = false {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !first && !s.objectExists(hash) {
 			return nil
 		}
-		reachable[hash] = true
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := s.verifyHashed(hash, kindCommit); err != nil {
+			return fmt.Errorf("snapshot %s: %w", hash, err)
 		}
+		seen[hash] = true
 		m, err := s.readCommitMetaStore(hash)
 		if err != nil {
 			return fmt.Errorf("snapshot %s: %w", hash, err)
 		}
-
-		if err := verifyObject(s.dir, hash, kindCommit); err != nil {
+		if err := s.verifyTree(m.Tree, seen); err != nil {
 			return err
 		}
-		reachable[m.Tree] = true
-		if err := verifyObject(s.dir, m.Tree, kindTree); err != nil {
-			return err
-		}
-		entries, err := s.readTreeRecursive(m.Tree)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			reachable[e.Hash] = true
-			if err := verifyObject(s.dir, e.Hash, kindBlob); err != nil {
-				return err
-			}
-		}
-		return nil
+		hash = m.Parent
 	}
-	checked := 0
-	for _, stream := range streams {
-		hash, err := readRef(s.dir, stream)
-		if err != nil {
-			continue
-		}
-		if err := visit(hash); err != nil {
-			return checked, err
-		}
-	}
-	checked = len(reachable)
-	return checked, nil
+	return nil
 }
 
-// verifyObject re-hashes a stored object and compares with its filename.
-func verifyObject(dir, hash string, kind objectKind) error {
-	data, err := os.ReadFile(objectPath(dir, hash))
+// verifyTree verifies a tree object and everything beneath it.
+func (s *Store) verifyTree(hash string, seen map[string]bool) error {
+	if seen[hash] {
+		return nil
+	}
+	data, err := s.readObject(hash)
 	if err != nil {
-		return fmt.Errorf("object %s missing: %w", hash, err)
+		return fmt.Errorf("object %s missing or corrupt: %w", hash, err)
 	}
-	payload, err := decompress(data)
+	if want, err := gitHash(kindTree, data); err != nil {
+		return err
+	} else if want != hash {
+		return fmt.Errorf("object %s hash mismatch (computed %s)", hash, want)
+	}
+	seen[hash] = true
+	for len(data) > 0 {
+		sp := indexByte(data, ' ')
+		if sp < 0 {
+			return fmt.Errorf("snapshot: corrupt tree %s", hash)
+		}
+		nul := indexByte(data[sp+1:], 0)
+		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
+			return fmt.Errorf("snapshot: corrupt tree %s", hash)
+		}
+		mode := string(data[:sp])
+		child := encodeHex(data[sp+2+nul : sp+2+nul+sha1RawLen])
+		data = data[sp+2+nul+sha1RawLen:]
+		if mode == "40000" {
+			err = s.verifyTree(child, seen)
+		} else if !seen[child] {
+			if err = s.verifyHashed(child, kindBlob); err == nil {
+				seen[child] = true
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// verifyHashed reads an object via the normal lookup path (loose, packed,
+// alternates) and checks its content hashes to its name.
+func (s *Store) verifyHashed(hash string, kind objectKind) error {
+	data, err := s.readObject(hash)
 	if err != nil {
-		return fmt.Errorf("object %s corrupt (zlib): %w", hash, err)
+		return fmt.Errorf("object %s missing or corrupt: %w", hash, err)
 	}
-	i := bytesIndexByte(payload, 0)
-	if i < 0 {
-		return fmt.Errorf("object %s corrupt (no header)", hash)
-	}
-	want, err := gitHash(kind, payload[i+1:])
+	want, err := gitHash(kind, data)
 	if err != nil {
 		return err
 	}

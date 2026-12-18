@@ -4,6 +4,15 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-18
+
+### Fixed
+- `Verify` now checks the whole history (every ancestor commit), every tree
+  including sub-directories, and every blob. Previously it only checked the
+  head commit's root tree and files.
+- `Verify` reads objects through the normal lookup path, so it no longer
+  reports packed or alternate-backed objects as missing.
+
 ## [0.3.1] - 2026-12-18
 
 ### Fixed
