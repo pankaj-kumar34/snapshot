@@ -22,6 +22,29 @@ Highlights:
 - **Bounded memory**: peak RAM ≈ one file's size
 - **Git-verified interop**: round-trip validated against real `git cat-file`/`ls-tree` in CI tests
 
+## snapshotctl (inspection CLI)
+
+`cmd/snapshotctl` is a small CLI for exercising and inspecting a store.
+
+```
+go run ./cmd/snapshotctl demo                    # guided walk-through in a temp dir
+go install github.com/pankaj-kumar34/snapshot/cmd/snapshotctl@latest
+
+snapshotctl snap <root>          # take a snapshot (store: ./.snapshot, stream: main)
+snapshotctl watch <root>         # snapshot on every change
+snapshotctl log | streams | stats | verify
+snapshotctl diff [-lines] HEAD~1 HEAD
+snapshotctl ls HEAD              # files in a snapshot
+snapshotctl cat HEAD~1 path/to/file
+snapshotctl restore [-mirror] [-force] <id> <target>
+snapshotctl restore-path <id> <path> <target>
+snapshotctl gc [-keep N] [-dry-run] | prune -keep N | pack
+snapshotctl git <args...>        # raw git plumbing against the store
+```
+
+Global flags: `-store DIR` (default `.snapshot`), `-stream NAME` (default `main`).
+Ids accept a full hash, `HEAD`, or `HEAD~N`.
+
 ## Install
 
 ```

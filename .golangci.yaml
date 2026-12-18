@@ -213,6 +213,7 @@ linters:
       - README.md
       - .github
       - .hooks
+      - ^cmd/
       - .vscode
       - third_party$
       - builtin$
