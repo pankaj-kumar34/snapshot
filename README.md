@@ -10,9 +10,9 @@ git --git-dir .snapshot ls-tree -r <snapshot-id>
 git --git-dir .snapshot log refs/streams/main
 ```
 
-## Why not locsnap
+## Features
 
-This library exists because [locsnap](https://github.com/patriceckhart/locsnap) is CLI-only (all logic under Go's unimportable `internal/`) and re-reads + re-hashes every file on every snapshot attempt, even when idle. `snapshot` fixes both:
+Highlights:
 
 - **Library-first** public API, zero subprocesses
 - **Stat-cache incremental engine**: unchanged files are never read or hashed; an unchanged 10k-file repo snapshots in ~100ms
@@ -68,7 +68,7 @@ store.Restore(ctx, id, target, snapshot.RestoreOpts{Mirror: true})
 // or undo just what the agent broke:
 store.RestorePath(ctx, id, "src/payments.go", "/tmp/fix", snapshot.RestoreOpts{})
 
-// or merge without deleting extras (locsnap-compatible behavior):
+// or merge without deleting extras:
 store.Restore(ctx, id, target, snapshot.RestoreOpts{Force: true})
 ```
 
