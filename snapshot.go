@@ -78,9 +78,10 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 		return &SnapshotResult{Duration: time.Since(start)}, nil
 	}
 
-	res, err := s.commitSnapshot(stream, oldEntries, newEntries, changed, skipped, cache, start)
+	res, err := s.commitSnapshot(w, stream, oldEntries, newEntries, changed, skipped, cache, start)
 	if err != nil {
 		w.cache, w.cacheHead = nil, ""
+		w.trees, w.treesHead = nil, ""
 		return nil, err
 	}
 	w.cache, w.cacheHead = cache, res.Commit
@@ -102,7 +103,7 @@ func resolveRoot(root string) (string, error) {
 // commitSnapshot writes changed blobs, the tree, commit, and ref, then
 // refreshes the stat-cache.
 func (s *Store) commitSnapshot(
-	stream string, oldEntries, newEntries []Entry,
+	w *streamWriter, stream string, oldEntries, newEntries []Entry,
 	changed map[string]struct{}, skipped int, cache *statCache, start time.Time,
 ) (*SnapshotResult, error) {
 	if err := s.writeChangedBlobs(newEntries); err != nil {
@@ -110,13 +111,18 @@ func (s *Store) commitSnapshot(
 	}
 	entries := stripContent(newEntries)
 	sortEntries(entries)
-	treeHash, err := s.writeTreeRecursive(entries)
-	if err != nil {
-		return nil, wrapCommitErr(err)
-	}
 	parent := ""
 	if head, err := readRef(s.dir, stream); err == nil {
 		parent = head
+	}
+	known, dirty := map[string]string{}, map[string]struct{}(nil)
+	if w.trees != nil && parent != "" && w.treesHead == parent {
+		known, dirty = w.trees, dirtyDirs(changed)
+	}
+	treeHash, err := s.writeTreeReusing(entries, known, dirty)
+	if err != nil {
+		w.trees, w.treesHead = nil, ""
+		return nil, wrapCommitErr(err)
 	}
 	bc := bytesChangedOf(changed, oldEntries, entries)
 	commitHash, err := s.writeCommit(stream, treeHash, parent, len(changed), bc)
@@ -131,6 +137,7 @@ func (s *Store) commitSnapshot(
 			return nil, wrapCommitErr(err)
 		}
 	}
+	w.trees, w.treesHead = known, commitHash
 	cache.replace(entries)
 	//nolint:errcheck // best-effort cache save; a miss only costs a full re-hash
 	cache.saveIfDirty(s.dir, stream)

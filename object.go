@@ -233,6 +233,11 @@ type streamWriter struct {
 	// every snapshot.
 	cache     *statCache
 	cacheHead string
+
+	// Directory path -> tree hash from the last snapshot, valid while the head
+	// equals treesHead; lets unchanged subtrees be reused.
+	trees     map[string]string
+	treesHead string
 }
 
 // syncDir fsyncs a directory so renames/creates within it are durable.

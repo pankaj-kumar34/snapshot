@@ -30,18 +30,49 @@ type treeEntry struct {
 	Hash string
 }
 
-// writeTreeRecursive builds nested tree objects from a sorted entry list and
-// writes them into the store, returning the root tree hash.
-func (s *Store) writeTreeRecursive(entries []Entry) (string, error) {
+// writeTreeReusing builds nested tree objects from an entry list, writes them
+// into the store and returns the root tree hash, with optional subtree reuse. known maps a
+// directory path ("" for the root, "a/b/" otherwise) to the tree hash it had
+// in the previous snapshot; any directory not in dirty and present in known is
+// reused without serializing or hashing. known is updated in place with the
+// hash of every directory visited so it can seed the next snapshot.
+func (s *Store) writeTreeReusing(entries []Entry, known map[string]string, dirty map[string]struct{}) (string, error) {
 	entries = append([]Entry(nil), entries...)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
-	return s.writeTree(0, entries)
+	return s.writeTree(0, entries, known, dirty)
+}
+
+// dirtyDirs returns every directory ("" root, "a/", "a/b/") that contains at
+// least one of the changed paths.
+func dirtyDirs(changed map[string]struct{}) map[string]struct{} {
+	out := map[string]struct{}{"": {}}
+	for p := range changed {
+		for i := 0; i < len(p); i++ {
+			if p[i] == '/' {
+				out[p[:i+1]] = struct{}{}
+			}
+		}
+	}
+	return out
 }
 
 // writeTree serializes the entries (sorted by path, all sharing the same
 // directory prefix of length depth) in a single pass: entries that belong to
 // the same subdirectory are contiguous, so each is handed to one recursive call.
-func (s *Store) writeTree(depth int, entries []Entry) (string, error) {
+func (s *Store) writeTree(
+	depth int, entries []Entry, known map[string]string, dirty map[string]struct{},
+) (string, error) {
+	dir := ""
+	if len(entries) > 0 {
+		dir = entries[0].Path[:depth]
+	}
+	if known != nil {
+		if h, ok := known[dir]; ok {
+			if _, isDirty := dirty[dir]; !isDirty {
+				return h, nil
+			}
+		}
+	}
 	var children []treeEntry
 	for i := 0; i < len(entries); {
 		rel := entries[i].Path[depth:]
@@ -55,7 +86,7 @@ func (s *Store) writeTree(depth int, entries []Entry) (string, error) {
 		for j < len(entries) && strings.HasPrefix(entries[j].Path[depth:], before+"/") {
 			j++
 		}
-		sub, err := s.writeTree(depth+len(before)+1, entries[i:j])
+		sub, err := s.writeTree(depth+len(before)+1, entries[i:j], known, dirty)
 		if err != nil {
 			return "", err
 		}
@@ -84,7 +115,11 @@ func (s *Store) writeTree(depth int, entries []Entry) (string, error) {
 		buf.b = append(buf.b, 0)
 		buf.rawHash(c.Hash)
 	}
-	return s.writeObject(kindTree, buf.Bytes())
+	h, err := s.writeObject(kindTree, buf.Bytes())
+	if err == nil && known != nil {
+		known[dir] = h
+	}
+	return h, err
 }
 
 // bytes2 is a minimal byte buffer used during tree serialization.

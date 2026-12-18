@@ -97,3 +97,56 @@ func TestInMemoryCacheInvalidatedWhenHeadMoves(t *testing.T) {
 		t.Fatalf("cache must be reloaded when head moved (err=%v)", err)
 	}
 }
+
+func TestSubtreeReuseMatchesFullRebuild(t *testing.T) {
+	ctx := context.Background()
+	s, work := testStore(t)
+	for _, f := range []string{"a/x.txt", "a/b/y.txt", "c/z.txt", "top.txt"} {
+		writeFile(t, work, f, f)
+	}
+	if _, err := s.Snapshot(ctx, "main", work); err != nil {
+		t.Fatal(err)
+	}
+	steps := []func(){
+		func() { writeFile(t, work, "a/b/y.txt", "changed") },
+		func() { writeFile(t, work, "c/new/n.txt", "new") },
+		func() { _ = os.Remove(filepath.Join(work, "c", "z.txt")) },
+		func() { _ = os.RemoveAll(filepath.Join(work, "a", "b")) },
+		func() { writeFile(t, work, "a/b/y.txt", "back") },
+	}
+	for i, step := range steps {
+		step()
+		r, err := s.Snapshot(ctx, "main", work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, _, err := scanRoot(work, 0, loadIgnore(work))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.captureAll(t, work, entries); err != nil {
+			t.Fatal(err)
+		}
+		want, err := s.writeTreeReusing(entries, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Tree != want {
+			t.Fatalf("step %d: reused tree %s != full rebuild %s", i, r.Tree, want)
+		}
+	}
+}
+
+// captureAll fills hashes for freshly scanned entries.
+func (s *Store) captureAll(t *testing.T, root string, entries []Entry) error {
+	t.Helper()
+	for i := range entries {
+		if entries[i].Mode == modeSymlink {
+			continue
+		}
+		if err := s.readEntry(root, &entries[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}

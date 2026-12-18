@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.9] - 2026-12-18
+
+### Performance
+- Unchanged subtrees are reused between snapshots: only directories that
+  contain a changed path are re-serialized, hashed and written. Directory
+  hashes are remembered per stream and discarded whenever the head moves or a
+  snapshot fails.
+
 ## [0.2.8] - 2026-12-18
 
 ### Performance
