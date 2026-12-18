@@ -136,7 +136,7 @@ func (s *Store) Restore(ctx context.Context, id, target string, opts RestoreOpts
 	if err != nil {
 		return fmt.Errorf("snapshot: resolve target: %w", err)
 	}
-	if strings.HasPrefix(absTarget, s.dir+string(filepath.Separator)) || absTarget == s.dir {
+	if s.insideStore(absTarget) {
 		return errors.New("snapshot: refusing to restore into the store itself")
 	}
 	m, err := s.readCommitMetaStore(id)
@@ -274,7 +274,7 @@ func (s *Store) restoreEntries(ctx context.Context, entries []Entry, target stri
 	if err != nil {
 		return err
 	}
-	if strings.HasPrefix(absTarget, s.dir+string(filepath.Separator)) || absTarget == s.dir {
+	if s.insideStore(absTarget) {
 		return errors.New("snapshot: refusing to restore into the store itself")
 	}
 	if err := os.MkdirAll(absTarget, dirPerm); err != nil {
@@ -356,4 +356,28 @@ func validateInside(root, dst string) error {
 		return fmt.Errorf("snapshot: path escapes target: %s", dst)
 	}
 	return nil
+}
+
+// insideStore reports whether p is the store directory or lies within it,
+// resolving symlinks on the longest existing prefix of p.
+func (s *Store) insideStore(p string) bool {
+	store := resolveExisting(s.dir)
+	p = resolveExisting(p)
+	return p == store || strings.HasPrefix(p, store+string(filepath.Separator))
+}
+
+// resolveExisting resolves symlinks in the deepest existing ancestor of p and
+// re-appends the non-existent remainder.
+func resolveExisting(p string) string {
+	p = filepath.Clean(p)
+	rest := ""
+	for cur := p; ; cur = filepath.Dir(cur) {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(r, rest)
+		}
+		if filepath.Dir(cur) == cur {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+	}
 }

@@ -52,3 +52,22 @@ func TestValidateInsideAllowsDotDotPrefixName(t *testing.T) {
 		t.Fatal("expected escape error")
 	}
 }
+
+func TestRestoreRefusesSymlinkIntoStore(t *testing.T) {
+	s, work := testStore(t)
+	writeFile(t, work, "a.txt", "x")
+	res, err := s.Snapshot(context.Background(), "main", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(s.Dir(), link); err != nil {
+		t.Skip("symlinks unsupported")
+	}
+	if err := s.Restore(context.Background(), res.Commit, link, RestoreOpts{Force: true}); err == nil {
+		t.Fatal("expected refusal")
+	}
+	if err := s.RestorePath(context.Background(), res.Commit, "a.txt", filepath.Join(link, "sub"), RestoreOpts{}); err == nil {
+		t.Fatal("expected refusal")
+	}
+}

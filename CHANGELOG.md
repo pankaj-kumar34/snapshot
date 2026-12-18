@@ -4,6 +4,12 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.5] - 2026-12-18
+
+### Security
+- `Restore`/`RestorePath` resolve symlinks before checking whether the target
+  lies inside the store, so a symlink pointing into `.snapshot` is refused.
+
 ## [0.2.4] - 2026-12-18
 
 ### Fixed
