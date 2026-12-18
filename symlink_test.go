@@ -58,7 +58,7 @@ func TestSymlinkCaptureAndRestore(t *testing.T) {
 		t.Fatalf("link target = %q, want real.txt", got)
 	}
 	gotAbs, _ := os.Readlink(filepath.Join(target, "abs-link"))
-	if gotAbs != work+"/real.txt" {
+	if filepath.Clean(gotAbs) != filepath.Clean(work+"/real.txt") { // Windows returns backslashes
 		t.Fatalf("abs link target = %q", gotAbs)
 	}
 	// the regular file restored normally
