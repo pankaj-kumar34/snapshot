@@ -199,16 +199,6 @@ linters:
       scope: declarations
       capital: true
 
-    goheader:
-      template: |-
-        IBM Confidential OCO Source Materials
-        event-notifications PID 5900AMC © Copyright IBM Corp. 2026
-        The source code for this program is not published or otherwise
-        divested of its trade secrets, irrespective of what has
-        been deposited with the U.S. Copyright Office.
-      values:
-        regexp:
-          YEAR: 20\d{2}
 
   exclusions:
     generated: lax

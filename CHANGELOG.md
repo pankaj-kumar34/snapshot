@@ -4,6 +4,15 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.3] - 2026-12-18
+
+### Fixed
+- `Log` now parses the commit timestamp into `CommitMeta.Time`.
+
+### Changed
+- Removed IBM license headers and the `goheader` lint rule.
+- Bumped `go` directive to 1.26.11.
+
 ## [0.2.2] - 2026-12-17
 
 ### Fixed

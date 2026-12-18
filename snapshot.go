@@ -1,9 +1,3 @@
-// IBM Confidential OCO Source Materials
-// event-notifications PID 5900AMC Â© Copyright IBM Corp. 2026
-// The source code for this program is not published or otherwise
-// divested of its trade secrets, irrespective of what has
-// been deposited with the U.S. Copyright Office.
-
 package snapshot
 
 import (
@@ -562,6 +556,8 @@ func parseCommitPayload(hash string, framed []byte) (*CommitMeta, error) {
 			m.Tree = strings.TrimPrefix(line, "tree ")
 		case strings.HasPrefix(line, "parent "):
 			m.Parent = strings.TrimPrefix(line, "parent ")
+		case strings.HasPrefix(line, "author "):
+			m.Time = parseGitTimestamp(line)
 		case strings.HasPrefix(line, "Snapshot-Stream: "):
 			m.Stream = strings.TrimPrefix(line, "Snapshot-Stream: ")
 		case strings.HasPrefix(line, "Snapshot-Files-Changed: "):
@@ -587,4 +583,21 @@ func readEntriesSerial(ctx context.Context, root string, jobs []readJob) error {
 		}
 	}
 	return nil
+}
+
+// parseGitTimestamp extracts the Unix seconds from a git "author name <email> ts tz" line.
+func parseGitTimestamp(line string) time.Time {
+	lt := strings.LastIndex(line, ">")
+	if lt < 0 || lt+1 >= len(line) {
+		return time.Time{}
+	}
+	fields := strings.Fields(line[lt+1:])
+	if len(fields) == 0 {
+		return time.Time{}
+	}
+	secs, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Unix(secs, 0).UTC()
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func testStore(t *testing.T) (*Store, string) {
@@ -138,5 +139,32 @@ func TestIncrementalSnapshotIsCheaper(t *testing.T) {
 	}
 	if res.FilesChanged != 1 || res.Commit == "" {
 		t.Fatalf("unexpected result %+v", res)
+	}
+}
+
+func TestLogEntryTimeParsedFromCommit(t *testing.T) {
+	framed := []byte(
+		"commit 42\x00tree t\nparent p\nauthor snapshot <snapshot@localhost> 1700000000 +0000\n" +
+			"committer snapshot <snapshot@localhost> 1700000000 +0000\n\nsnapshot\n\n" +
+			"Snapshot-Stream: main\nSnapshot-Files-Changed: 1\n",
+	)
+	m, err := parseCommitPayload("42", framed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Unix(1700000000, 0).UTC()
+	if !m.Time.Equal(want) {
+		t.Fatalf("Time = %v, want %v", m.Time, want)
+	}
+}
+
+func TestLogEntryTimeMalformedCommitIsZero(t *testing.T) {
+	framed := []byte("commit 42\x00tree t\nauthor snapshot <snapshot@localhost> notanumber +0000\n")
+	m, err := parseCommitPayload("42", framed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.Time.IsZero() {
+		t.Fatalf("Time = %v, want zero", m.Time)
 	}
 }
