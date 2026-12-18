@@ -4,6 +4,12 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-18
+
+### Fixed
+- `Open` now writes `HEAD` (`ref: refs/streams/main`) in the store, so
+  `git --git-dir .snapshot ...` works out of the box as documented.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

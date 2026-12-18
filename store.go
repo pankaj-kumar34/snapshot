@@ -60,6 +60,11 @@ func Open(dir string, opts ...Option) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ensureGitHead(abs); err != nil {
+		//nolint:errcheck // best-effort unlock on the init error path
+		fl.release()
+		return nil, err
+	}
 	return &Store{
 		dir: abs, dur: cfg.Durability, maxFile: cfg.MaxFileSize,
 		altDirs: cfg.AltDirs, lock: fl, writers: map[string]*streamWriter{},
@@ -167,4 +172,19 @@ func autoAlternateDir(storeDir string) string {
 		return cand
 	}
 	return ""
+}
+
+// ensureGitHead writes a HEAD file when missing. Git plumbing only accepts a
+// directory that has one, so this makes `git --git-dir <store> ...` work.
+func ensureGitHead(dir string) error {
+	head := filepath.Join(dir, "HEAD")
+	if _, err := os.Stat(head); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("snapshot: init store: %w", err)
+	}
+	if err := os.WriteFile(head, []byte("ref: refs/streams/main\n"), filePerm); err != nil {
+		return fmt.Errorf("snapshot: init store: %w", err)
+	}
+	return nil
 }

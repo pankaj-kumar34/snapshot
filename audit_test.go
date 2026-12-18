@@ -150,3 +150,16 @@ func (s *Store) captureAll(t *testing.T, root string, entries []Entry) error {
 	}
 	return nil
 }
+
+func TestOpenWritesGitHead(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b, err := os.ReadFile(filepath.Join(dir, "HEAD"))
+	if err != nil || string(b) != "ref: refs/streams/main\n" {
+		t.Fatalf("HEAD = %q, %v", b, err)
+	}
+}
