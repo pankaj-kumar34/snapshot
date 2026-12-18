@@ -56,6 +56,9 @@ func (s *Store) Log(ctx context.Context, stream string, limit int) ([]LogEntry, 
 			Parent: m.Parent,
 			Stream: m.Stream,
 			Time:   m.Time,
+
+			FilesChanged: m.FilesChanged,
+			BytesChanged: m.BytesChanged,
 		})
 		hash = m.Parent
 	}
@@ -277,33 +280,8 @@ func (s *Store) restoreEntries(ctx context.Context, entries []Entry, target stri
 	if err := os.MkdirAll(absTarget, dirPerm); err != nil {
 		return err
 	}
-	for _, e := range entries {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		dst := filepath.Join(absTarget, filepath.FromSlash(e.Path))
-		if err := validateInside(absTarget, dst); err != nil {
-			return err
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), dirPerm); err != nil {
-			return err
-		}
-		data, err := s.readObject(e.Hash)
-		if err != nil {
-			return fmt.Errorf("snapshot: read blob %s: %w", e.Hash, err)
-		}
-		mode := os.FileMode(filePerm)
-		if e.Mode == modeExecutable {
-			mode = dirPerm
-		}
-		if err := os.WriteFile(dst, data, mode); err != nil {
-			return err
-		}
-		if e.Mode == modeExecutable {
-			if err := os.Chmod(dst, dirPerm); err != nil {
-				return err
-			}
-		}
+	if err := s.writeTreeEntries(ctx, absTarget, entries); err != nil {
+		return err
 	}
 	if opts.Mirror {
 		return mirrorDelete(absTarget, entries)
@@ -374,7 +352,7 @@ func validateInside(root, dst string) error {
 	if err != nil {
 		return err
 	}
-	if strings.HasPrefix(rel, "..") {
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("snapshot: path escapes target: %s", dst)
 	}
 	return nil

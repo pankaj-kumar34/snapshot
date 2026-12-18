@@ -31,7 +31,6 @@ func writeFile(t *testing.T, root, rel, content string) {
 	}
 }
 
-
 func TestSnapshotRestoreRoundTrip(t *testing.T) {
 	s, work := testStore(t)
 	writeFile(t, work, "a.txt", "hello")

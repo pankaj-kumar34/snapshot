@@ -1,0 +1,54 @@
+package snapshot
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLogReportsChangeCounts(t *testing.T) {
+	s, work := testStore(t)
+	writeFile(t, work, "a.txt", "hello")
+	writeFile(t, work, "b.txt", "world")
+	if _, err := s.Snapshot(context.Background(), "main", work); err != nil {
+		t.Fatal(err)
+	}
+	log, err := s.Log(context.Background(), "main", 0)
+	if err != nil || len(log) != 1 {
+		t.Fatalf("log: %v %v", log, err)
+	}
+	if log[0].FilesChanged != 2 || log[0].BytesChanged != 10 {
+		t.Fatalf("counts = %d/%d, want 2/10", log[0].FilesChanged, log[0].BytesChanged)
+	}
+}
+
+func TestRestorePathPreservesSymlink(t *testing.T) {
+	s, work := testStore(t)
+	writeFile(t, work, "d/real.txt", "x")
+	if err := os.Symlink("real.txt", filepath.Join(work, "d", "link")); err != nil {
+		t.Skip("symlinks unsupported")
+	}
+	res, err := s.Snapshot(context.Background(), "main", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if err := s.RestorePath(context.Background(), res.Commit, "d", out, RestoreOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(filepath.Join(out, "link"))
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("link not a symlink: %v %v", fi, err)
+	}
+}
+
+func TestValidateInsideAllowsDotDotPrefixName(t *testing.T) {
+	root := t.TempDir()
+	if err := validateInside(root, filepath.Join(root, "..foo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateInside(root, filepath.Join(root, "..", "x")); err == nil {
+		t.Fatal("expected escape error")
+	}
+}

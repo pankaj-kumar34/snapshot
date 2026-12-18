@@ -4,6 +4,20 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.4] - 2026-12-18
+
+### Fixed
+- `Log` now really returns `FilesChanged`/`BytesChanged` and stream: the commit
+  parser stopped at the first blank line, so body trailers were never read.
+- `RestorePath` restores symlinks as symlinks (it wrote them as regular files);
+  it now shares the write path with `Restore`.
+- `validateInside` no longer rejects names that merely start with `..`.
+- Malformed numeric commit trailers are ignored instead of silently discarded
+  (fixes errcheck lint findings).
+
+### Removed
+- Dead `sync.Mutex` placeholder in `snapshot.go`.
+
 ## [0.2.3] - 2026-12-18
 
 ### Fixed

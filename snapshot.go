@@ -547,30 +547,38 @@ func parseCommitPayload(hash string, framed []byte) (*CommitMeta, error) {
 		payload = payload[i+1:]
 	}
 	m := &CommitMeta{Hash: hash, Time: time.Time{}}
+	inBody := false
 	for line := range strings.SplitSeq(string(payload), "\n") {
 		if line == "" {
-			break
+			inBody = true
+			continue
+		}
+		if !inBody {
+			switch {
+			case strings.HasPrefix(line, "tree "):
+				m.Tree = strings.TrimPrefix(line, "tree ")
+			case strings.HasPrefix(line, "parent "):
+				m.Parent = strings.TrimPrefix(line, "parent ")
+			case strings.HasPrefix(line, "author "):
+				m.Time = parseGitTimestamp(line)
+			}
+			continue
 		}
 		switch {
-		case strings.HasPrefix(line, "tree "):
-			m.Tree = strings.TrimPrefix(line, "tree ")
-		case strings.HasPrefix(line, "parent "):
-			m.Parent = strings.TrimPrefix(line, "parent ")
-		case strings.HasPrefix(line, "author "):
-			m.Time = parseGitTimestamp(line)
 		case strings.HasPrefix(line, "Snapshot-Stream: "):
 			m.Stream = strings.TrimPrefix(line, "Snapshot-Stream: ")
 		case strings.HasPrefix(line, "Snapshot-Files-Changed: "):
-			m.FilesChanged, _ = strconv.Atoi(strings.TrimPrefix(line, "Snapshot-Files-Changed: "))
+			if n, err := strconv.Atoi(strings.TrimPrefix(line, "Snapshot-Files-Changed: ")); err == nil {
+				m.FilesChanged = n
+			}
 		case strings.HasPrefix(line, "Snapshot-Bytes-Changed: "):
-			m.BytesChanged, _ = strconv.ParseInt(strings.TrimPrefix(line, "Snapshot-Bytes-Changed: "), 10, 64)
+			if n, err := strconv.ParseInt(strings.TrimPrefix(line, "Snapshot-Bytes-Changed: "), 10, 64); err == nil {
+				m.BytesChanged = n
+			}
 		}
 	}
 	return m, nil
 }
-
-// streamWriter serialization is provided by mu; a wait method guards shutdown.
-var _ = sync.Mutex{}
 
 // readEntriesSerial processes jobs one at a time.
 func readEntriesSerial(ctx context.Context, root string, jobs []readJob) error {
