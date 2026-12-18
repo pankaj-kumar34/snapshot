@@ -199,21 +199,36 @@ func TestVerifyChecksOlderSnapshots(t *testing.T) {
 	}
 }
 
-func TestVerifyChecksSubtrees(t *testing.T) {
-	s, _, commits := verifyFixture(t)
-	head, _ := s.readCommitMetaStore(commits[2])
-	root, _ := s.readObject(head.Tree)
-	// find the "d" subtree hash in the root tree
+// subtreeHash returns the hash of the top-level "d" directory tree of a commit.
+func subtreeHash(t *testing.T, s *Store, commit string) string {
+	t.Helper()
+	m, _ := s.readCommitMetaStore(commit)
+	root, _ := s.readObject(m.Tree)
 	i := bytes.Index(root, []byte("d\x00"))
 	if i < 0 {
 		t.Fatal("no d entry")
 	}
-	sub := encodeHex(root[i+2 : i+2+sha1RawLen])
-	if err := os.WriteFile(objectPath(s.dir, sub), []byte("garbage"), 0o644); err != nil {
+	return encodeHex(root[i+2 : i+2+sha1RawLen])
+}
+
+// A sub-tree replaced by a different but perfectly readable tree object must
+// be caught by hash verification (it is not merely unreadable).
+func TestVerifyChecksSubtrees(t *testing.T) {
+	s, _, commits := verifyFixture(t)
+	good := subtreeHash(t, s, commits[2])
+	other := subtreeHash(t, s, commits[0])
+	if good == other {
+		t.Fatal("fixture subtrees should differ")
+	}
+	data, err := os.ReadFile(objectPath(s.dir, other))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(objectPath(s.dir, good), data, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Verify(context.Background()); err == nil {
-		t.Fatal("expected sub-tree corruption to be detected")
+		t.Fatal("expected sub-tree hash mismatch to be detected")
 	}
 }
 
