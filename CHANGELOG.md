@@ -4,6 +4,15 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.7] - 2026-12-18
+
+### Changed
+- Changed files are now written to the store as soon as they are hashed instead
+  of being held in memory until the commit, so peak memory scales with the
+  number of workers rather than the whole batch of changes.
+- `stripContent` now actually drops file contents (it previously only copied
+  them, leaving content referenced by the in-memory stat cache).
+
 ## [0.2.6] - 2026-12-18
 
 ### Performance

@@ -351,7 +351,7 @@ func (s *Store) captureChanged(ctx context.Context, root string, old, cur []Entr
 		}
 		pending = append(pending, readJob{e: e, o: o, existed: existed})
 	}
-	if err := readEntriesParallel(ctx, root, pending); err != nil {
+	if err := s.readEntriesParallel(ctx, root, pending); err != nil {
 		return nil, err
 	}
 	for _, job := range pending {
@@ -371,9 +371,8 @@ type readJob struct {
 	existed bool
 }
 
-// readEntry reads + hashes one file into the entry; content is retained in
-// memory for the blob-write phase.
-func readEntry(root string, e *Entry) error {
+// readEntry reads, hashes and stores one file's blob; content is not retained.
+func (s *Store) readEntry(root string, e *Entry) error {
 	full := filepath.Join(root, filepath.FromSlash(e.Path))
 	data, err := os.ReadFile(full)
 	if err != nil {
@@ -383,20 +382,28 @@ func readEntry(root string, e *Entry) error {
 	if err != nil {
 		return err
 	}
+	// Persist the blob right away so only the files currently being
+	// processed are held in memory (not the whole batch of changes).
+	stored, err := s.writeObject(kindBlob, data)
+	if err != nil {
+		return wrapCommitErr(err)
+	}
+	if stored != hash {
+		return errors.New("snapshot: content hash mismatch")
+	}
 	e.Hash = hash
-	e.Content = data
 	return nil
 }
 
 // readEntriesParallel reads+hashes entries with a bounded worker pool.
 // Small batches run serially (pool overhead dominates below ~8 files).
 // On error or cancellation the pool drains and the first error wins.
-func readEntriesParallel(ctx context.Context, root string, jobs []readJob) error {
+func (s *Store) readEntriesParallel(ctx context.Context, root string, jobs []readJob) error {
 	if len(jobs) == 0 {
 		return nil
 	}
 	if len(jobs) < parallelHashThreshold {
-		return readEntriesSerial(ctx, root, jobs)
+		return s.readEntriesSerial(ctx, root, jobs)
 	}
 	workers := defaultHashWorkers
 	if n := runtime.NumCPU(); n < workers {
@@ -411,7 +418,7 @@ func readEntriesParallel(ctx context.Context, root string, jobs []readJob) error
 				if ctx.Err() != nil {
 					continue // drain; error reported below
 				}
-				if err := readEntry(root, j.e); err != nil {
+				if err := s.readEntry(root, j.e); err != nil {
 					select {
 					case errCh <- err:
 					default:
@@ -480,6 +487,9 @@ func markDeletions(old, cur []Entry, changed map[string]struct{}) {
 func stripContent(entries []Entry) []Entry {
 	out := make([]Entry, len(entries))
 	copy(out, entries)
+	for i := range out {
+		out[i].Content = nil
+	}
 	return out
 }
 
@@ -581,12 +591,12 @@ func parseCommitPayload(hash string, framed []byte) (*CommitMeta, error) {
 }
 
 // readEntriesSerial processes jobs one at a time.
-func readEntriesSerial(ctx context.Context, root string, jobs []readJob) error {
+func (s *Store) readEntriesSerial(ctx context.Context, root string, jobs []readJob) error {
 	for _, j := range jobs {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := readEntry(root, j.e); err != nil {
+		if err := s.readEntry(root, j.e); err != nil {
 			return err
 		}
 	}
