@@ -7,6 +7,7 @@
 package snapshot
 
 import (
+	"runtime"
 	//nolint:gosec // SHA-1 is mandated by the Git object format; not used for security.
 	"crypto/sha1"
 	"encoding/hex"
@@ -241,7 +242,12 @@ type streamWriter struct {
 }
 
 // syncDir fsyncs a directory so renames/creates within it are durable.
+// Windows cannot open or fsync a directory handle (access denied), and NTFS
+// journals metadata, so this is a no-op there.
 func syncDir(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	d, err := os.Open(path)
 	if err != nil {
 		return err

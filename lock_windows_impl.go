@@ -16,7 +16,7 @@ var (
 
 const (
 	lockfileExclusiveLock   = 0x2
-	lockfileFailImmediately = 0x10
+	lockfileFailImmediately = 0x1 // LOCKFILE_FAIL_IMMEDIATELY
 )
 
 // lockRange exclusively locks the whole file. nonBlocking adds
