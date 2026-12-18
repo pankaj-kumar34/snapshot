@@ -71,3 +71,29 @@ func TestRestoreRefusesSymlinkIntoStore(t *testing.T) {
 		t.Fatal("expected refusal")
 	}
 }
+
+func TestInMemoryCacheInvalidatedWhenHeadMoves(t *testing.T) {
+	ctx := context.Background()
+	s, work := testStore(t)
+	writeFile(t, work, "a.txt", "one")
+	r1, err := s.Snapshot(ctx, "main", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, work, "a.txt", "two!")
+	if _, err := s.Snapshot(ctx, "main", work); err != nil {
+		t.Fatal(err)
+	}
+	// Move the head behind the in-memory cache's back.
+	if err := writeRef(s.dir, "main", r1.Commit); err != nil {
+		t.Fatal(err)
+	}
+	w := s.writerFor("main")
+	before := w.cache
+	if before == nil {
+		t.Fatal("expected in-memory cache after snapshot")
+	}
+	if _, cache, _, err := s.loadEntriesFor(w, "main"); err != nil || cache == before {
+		t.Fatalf("cache must be reloaded when head moved (err=%v)", err)
+	}
+}

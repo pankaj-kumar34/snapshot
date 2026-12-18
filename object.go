@@ -227,6 +227,12 @@ type streamWriter struct {
 	name    string
 	mu      sync.Mutex
 	drained bool
+
+	// In-memory stat cache, valid only while the stream head still equals
+	// cacheHead (guarded by mu). Avoids re-parsing the on-disk cache on
+	// every snapshot.
+	cache     *statCache
+	cacheHead string
 }
 
 // syncDir fsyncs a directory so renames/creates within it are durable.

@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.8] - 2026-12-18
+
+### Performance
+- The per-stream stat cache is kept in memory between snapshots and reused
+  while the stream head is unchanged, instead of being re-read and re-parsed
+  from disk each time. Unchanged-snapshot allocations on a 10k-file tree drop
+  ~60% (152k to 62k) and memory ~45% (25 MB to 14 MB).
+
 ## [0.2.7] - 2026-12-18
 
 ### Changed

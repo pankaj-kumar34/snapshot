@@ -57,7 +57,7 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 		return nil, err
 	}
 
-	oldEntries, cache, err := s.loadEntriesFor(stream)
+	oldEntries, cache, head, err := s.loadEntriesFor(w, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -74,10 +74,17 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 		// Nothing changed: persist cache refresh (mtimes may have advanced).
 		//nolint:errcheck // best-effort cache save; a miss only costs a full re-hash
 		cache.saveIfDirty(s.dir, stream)
+		w.cache, w.cacheHead = cache, head
 		return &SnapshotResult{Duration: time.Since(start)}, nil
 	}
 
-	return s.commitSnapshot(stream, oldEntries, newEntries, changed, skipped, cache, start)
+	res, err := s.commitSnapshot(stream, oldEntries, newEntries, changed, skipped, cache, start)
+	if err != nil {
+		w.cache, w.cacheHead = nil, ""
+		return nil, err
+	}
+	w.cache, w.cacheHead = cache, res.Commit
+	return res, nil
 }
 
 // resolveRoot validates and absolutizes the snapshot root.
@@ -196,31 +203,31 @@ func (s *Store) maxFileSize() int64 { return s.maxFile }
 // loadEntriesFor returns the previous entries for a stream and a usable cache.
 // If the cache is missing or corrupt but a parent commit exists, entries are
 // recovered by walking the parent tree (full-scan fallback).
-func (s *Store) loadEntriesFor(stream string) ([]Entry, *statCache, error) {
-	cache := loadStatCache(s.dir, stream)
-	if head, err := readRef(s.dir, stream); err == nil && head != "" {
-		if !cache.valid {
+func (s *Store) loadEntriesFor(w *streamWriter, stream string) ([]Entry, *statCache, string, error) {
+	head, err := readRef(s.dir, stream)
+	if err != nil {
+		head = ""
+	}
+	cache := w.cache
+	if cache == nil || head == "" || w.cacheHead != head {
+		cache = loadStatCache(s.dir, stream)
+		if head != "" && !cache.valid {
 			m, err := readCommitMeta(s.dir, head)
 			if err != nil {
-				return nil, cache, err
+				return nil, cache, head, err
 			}
 			entries, err := s.readTreeWithSizes(m.Tree)
 			if err != nil {
-				return nil, cache, err
+				return nil, cache, head, err
 			}
 			cache.resetWith(entries)
 		}
-		out := make([]Entry, 0, len(cache.entries))
-		for _, e := range cache.entries {
-			out = append(out, e)
-		}
-		return out, cache, nil
 	}
 	out := make([]Entry, 0, len(cache.entries))
 	for _, e := range cache.entries {
 		out = append(out, e)
 	}
-	return out, cache, nil
+	return out, cache, head, nil
 }
 
 // scanRoot stats every regular file under root (gitignore-aware).
