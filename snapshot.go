@@ -204,7 +204,7 @@ func (s *Store) loadEntriesFor(stream string) ([]Entry, *statCache, error) {
 			if err != nil {
 				return nil, cache, err
 			}
-			entries, err := s.readTreeRecursive(m.Tree, "")
+			entries, err := s.readTreeWithSizes(m.Tree)
 			if err != nil {
 				return nil, cache, err
 			}

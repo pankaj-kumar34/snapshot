@@ -85,11 +85,11 @@ func (s *Store) Diff(_ context.Context, a, b string) ([]DiffEntry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: resolve %s: %w", b, err)
 	}
-	ea, err := s.readTreeRecursive(ma.Tree, "")
+	ea, err := s.readTreeRecursive(ma.Tree)
 	if err != nil {
 		return nil, err
 	}
-	eb, err := s.readTreeRecursive(mb.Tree, "")
+	eb, err := s.readTreeRecursive(mb.Tree)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +143,7 @@ func (s *Store) Restore(ctx context.Context, id, target string, opts RestoreOpts
 	if err != nil {
 		return fmt.Errorf("snapshot: resolve %s: %w", id, err)
 	}
-	entries, err := s.readTreeRecursive(m.Tree, "")
+	entries, err := s.readTreeRecursive(m.Tree)
 	if err != nil {
 		return err
 	}
@@ -237,7 +237,7 @@ func (s *Store) RestorePath(ctx context.Context, id, path, target string, opts R
 	if err != nil {
 		return fmt.Errorf("snapshot: resolve %s: %w", id, err)
 	}
-	all, err := s.readTreeRecursive(m.Tree, "")
+	all, err := s.readTreeRecursive(m.Tree)
 	if err != nil {
 		return err
 	}

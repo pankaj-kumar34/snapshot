@@ -105,7 +105,7 @@ func (s *Sink) replicateStream(ctx context.Context, store *Store, stream, head s
 		if err := s.copyObject(store, c.Tree); err != nil {
 			return err
 		}
-		entries, err := store.readTreeRecursive(c.Tree, "")
+		entries, err := store.readTreeRecursive(c.Tree)
 		if err != nil {
 			continue // unreadable tree: next snapshot retries
 		}
@@ -233,7 +233,7 @@ func (s *Sink) VerifySink(ctx context.Context, store *Store) (int, error) {
 				return checked, fmt.Errorf("sink commit %s: %w", hash, err)
 			}
 			checked++
-			entries, err := store.readTreeRecursive(m.Tree, "")
+			entries, err := store.readTreeRecursive(m.Tree)
 			if err != nil {
 				return checked, err
 			}

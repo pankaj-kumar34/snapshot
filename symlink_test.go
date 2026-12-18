@@ -33,7 +33,7 @@ func TestSymlinkCaptureAndRestore(t *testing.T) {
 
 	// git must see the symlink as mode 120000
 	m, _ := readCommitMeta(dir, res.Commit)
-	entries, err := s.readTreeRecursive(m.Tree, "")
+	entries, err := s.readTreeRecursive(m.Tree)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -65,7 +65,7 @@ func TestPackAndReadBack(t *testing.T) {
 		if err != nil {
 			t.Fatalf("commit %s unreadable after pack: %v", l.Commit[:8], err)
 		}
-		entries, err := s.readTreeRecursive(m.Tree, "")
+		entries, err := s.readTreeRecursive(m.Tree)
 		if err != nil {
 			t.Fatalf("tree %s unreadable after pack: %v", m.Tree[:8], err)
 		}

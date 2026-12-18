@@ -53,7 +53,7 @@ func TestAlternatesReadFromGitObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, err := s.readTreeRecursive(m.Tree, "")
+	entries, err := s.readTreeRecursive(m.Tree)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestAlternatesDurableAfterGitPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, _ := readCommitMeta(storeDir, res.Commit)
-	entries, _ := s.readTreeRecursive(m.Tree, "")
+	entries, _ := s.readTreeRecursive(m.Tree)
 	for _, e := range entries {
 		if _, err := os.Stat(objectPath(storeDir, e.Hash)); err != nil {
 			t.Fatalf("object %s not in store: %v", e.Hash, err)

@@ -86,7 +86,7 @@ func TestVerifyDetectsCorruption(t *testing.T) {
 	}
 	head, _ := readRef(dir, streams[0])
 	m, _ := readCommitMeta(dir, head)
-	entries, _ := s.readTreeRecursive(m.Tree, "")
+	entries, _ := s.readTreeRecursive(m.Tree)
 	if len(entries) == 0 {
 		t.Fatal("no entries")
 	}

@@ -69,12 +69,12 @@ func (s *Store) loadDiffTrees(a, b string) (*diffTrees, error) {
 		return nil, fmt.Errorf("snapshot: resolve %s: %w", b, err)
 	}
 	t := &diffTrees{a: map[string]Entry{}, b: map[string]Entry{}}
-	if ea, err := s.readTreeRecursive(ma.Tree, ""); err == nil {
+	if ea, err := s.readTreeRecursive(ma.Tree); err == nil {
 		for _, e := range ea {
 			t.a[e.Path] = e
 		}
 	}
-	if eb, err := s.readTreeRecursive(mb.Tree, ""); err == nil {
+	if eb, err := s.readTreeRecursive(mb.Tree); err == nil {
 		for _, e := range eb {
 			t.b[e.Path] = e
 		}

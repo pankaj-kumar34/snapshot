@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 )
@@ -36,41 +35,32 @@ type treeEntry struct {
 func (s *Store) writeTreeRecursive(entries []Entry) (string, error) {
 	entries = append([]Entry(nil), entries...)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
-	return s.writeTree("", entries)
+	return s.writeTree(0, entries)
 }
 
-func (s *Store) writeTree(prefix string, entries []Entry) (string, error) {
-	var dirs []string
-	seen := map[string]bool{}
+// writeTree serializes the entries (sorted by path, all sharing the same
+// directory prefix of length depth) in a single pass: entries that belong to
+// the same subdirectory are contiguous, so each is handed to one recursive call.
+func (s *Store) writeTree(depth int, entries []Entry) (string, error) {
 	var children []treeEntry
-
-	for _, e := range entries {
-		if !strings.HasPrefix(e.Path, prefix) {
+	for i := 0; i < len(entries); {
+		rel := entries[i].Path[depth:]
+		before, _, ok := strings.Cut(rel, "/")
+		if !ok {
+			children = append(children, treeEntry{Mode: entries[i].Mode, Name: rel, Hash: entries[i].Hash})
+			i++
 			continue
 		}
-		rel := strings.TrimPrefix(e.Path, prefix)
-		if rel == "" {
-			continue
+		j := i + 1
+		for j < len(entries) && strings.HasPrefix(entries[j].Path[depth:], before+"/") {
+			j++
 		}
-		if before, _, ok := strings.Cut(rel, "/"); ok {
-			dir := before
-			if !seen[dir] {
-				seen[dir] = true
-				dirs = append(dirs, dir)
-			}
-		} else {
-			children = append(children, treeEntry{Mode: e.Mode, Name: rel, Hash: e.Hash})
-		}
-	}
-
-	slices.Sort(dirs)
-
-	for _, d := range dirs {
-		sub, err := s.writeTree(prefix+d+"/", entries)
+		sub, err := s.writeTree(depth+len(before)+1, entries[i:j])
 		if err != nil {
 			return "", err
 		}
-		children = append(children, treeEntry{Mode: "40000", Name: d, Hash: sub})
+		children = append(children, treeEntry{Mode: "40000", Name: before, Hash: sub})
+		i = j
 	}
 
 	// Sort git-style: trees get "/" appended for ordering.
@@ -139,7 +129,17 @@ func hexVal(c byte) (byte, error) {
 }
 
 // readTreeRecursive walks a tree object and returns all file entries.
-func (s *Store) readTreeRecursive(hash, prefix string) ([]Entry, error) {
+func (s *Store) readTreeRecursive(hash string) ([]Entry, error) {
+	return s.readTree(hash, "", false)
+}
+
+// readTreeWithSizes is readTreeRecursive but also fills Entry.Size, which
+// requires reading every blob; use only when sizes are needed.
+func (s *Store) readTreeWithSizes(hash string) ([]Entry, error) {
+	return s.readTree(hash, "", true)
+}
+
+func (s *Store) readTree(hash, prefix string, withSize bool) ([]Entry, error) {
 	data, err := s.readObject(hash)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: read tree %s: %w", hash, err)
@@ -161,7 +161,7 @@ func (s *Store) readTreeRecursive(hash, prefix string) ([]Entry, error) {
 		data = next
 		full := prefix + name
 		if mode == "40000" {
-			sub, err := s.readTreeRecursive(encodeHex(raw), full+"/")
+			sub, err := s.readTree(encodeHex(raw), full+"/", withSize)
 			if err != nil {
 				return nil, err
 			}
@@ -169,8 +169,10 @@ func (s *Store) readTreeRecursive(hash, prefix string) ([]Entry, error) {
 			continue
 		}
 		size := int64(0)
-		if blob, err := s.readObject(encodeHex(raw)); err == nil {
-			size = int64(len(blob))
+		if withSize {
+			if blob, err := s.readObject(encodeHex(raw)); err == nil {
+				size = int64(len(blob))
+			}
 		}
 		out = append(out, Entry{Path: full, Mode: mode, Hash: encodeHex(raw), Size: size})
 	}

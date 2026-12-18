@@ -48,7 +48,7 @@ func TestGitignoreFileHonored(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, _ := readCommitMeta(dir, res.Commit)
-	entries, err := s.readTreeRecursive(m.Tree, "")
+	entries, err := s.readTreeRecursive(m.Tree)
 	if err != nil {
 		t.Fatal(err)
 	}

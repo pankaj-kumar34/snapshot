@@ -4,6 +4,15 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.6] - 2026-12-18
+
+### Performance
+- Tree reads no longer read and decompress every blob just to fill
+  `Entry.Size`; sizes are loaded only when rebuilding the stat cache. Restore
+  allocations roughly halved (86 MB to 43 MB) and ~21% faster.
+- `writeTree` serializes directories in a single pass instead of rescanning all
+  entries per directory.
+
 ## [0.2.5] - 2026-12-18
 
 ### Security

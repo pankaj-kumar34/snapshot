@@ -281,7 +281,7 @@ func (s *Store) Verify(ctx context.Context) (int, error) {
 		if err := verifyObject(s.dir, m.Tree, kindTree); err != nil {
 			return err
 		}
-		entries, err := s.readTreeRecursive(m.Tree, "")
+		entries, err := s.readTreeRecursive(m.Tree)
 		if err != nil {
 			return err
 		}
