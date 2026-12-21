@@ -4,6 +4,64 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **Stat-cache false negatives**: a same-size edit whose mtime was preserved (as
+  `cp -p`, `tar -x`, `rsync -a` and `git checkout` of an older blob all do) was
+  silently missed — `Snapshot` returned an empty commit and the new bytes were
+  never stored. The cache identity is now size+mode+mtime+**ctime+inode**, and
+  files whose timestamps are not older than the snapshot that cached them are
+  re-read (git's "racy clean" rule), so edits made inside one timestamp tick on
+  coarse-mtime filesystems are also caught. A steady-state no-op snapshot still
+  performs no file reads and no index rewrite.
+
+### Added
+- `Entry.CTime` and `Entry.Ino`, populated from the platform stat (Linux, BSD
+  and macOS; zero elsewhere, where the racy rule is skipped). `cache/<stream>.stamp`
+  records the validating snapshot's start time.
+
+## [0.4.0] - 2026-12-18
+
+### Fixed
+- **GC/Prune racing snapshots**: `GC` and `Prune` now exclude running snapshots
+  (shared/exclusive store lock). Previously a sweep between a snapshot's blob
+  writes and its ref update could delete the new blobs, and `Prune` could
+  overwrite a freshly written head.
+- **Packed objects**: `Sink.Replicate` silently produced an empty/broken
+  replica after `Pack` (it only handled loose objects) and now copies packed
+  and alternate-backed objects. Tree read errors fail the replication instead
+  of being skipped and marked done. Snapshot recovery from a corrupt stat cache
+  no longer fails when history is packed.
+- **Stream names**: names are now encoded injectively into file names. Before,
+  `a/b` and `a_b` (and names differing around `..`) shared one ref and stat
+  cache. Names such as `main` are unchanged; streams created with `/`, `\` or
+  `..` in older versions were stored under the old mangled name and appear
+  under that name (`a_b`).
+- **Prune** keeps each commit's timestamp and change counts (they were reset),
+  applies `KeepYoungerThan` together with `KeepLast` as documented, and treats a
+  policy with no criteria as a no-op instead of keeping only the head.
+- `Harness.ChangedSince` compares against the checkpoint it is given even when
+  another checkpoint was taken in between.
+- Watcher: re-snapshots after an inotify overflow; `.gitignore` is re-read only
+  when a `.gitignore` is created (not on every file creation).
+- `VerifySink` verifies the sink from its own objects (commits, trees, blobs).
+
+### Durability
+- Stream refs are fsynced before the rename (unless `DurabilityFast`); packs
+  and indexes are fsynced, and the pack directory synced, before loose objects
+  are deleted. A pack is published to readers before loose copies are removed.
+- `Pack` bounds a single pack to 256 MiB (the rest stays loose for the next
+  call) instead of buffering every loose object.
+- `GC` removes stale (>1h) `.tmp-*` files, which it never did before.
+
+### Changed
+- `GCOptions.KeepPerStream`, `KeepDuration` and `MaxStoreBytes` are deprecated
+  and were always ignored; GC only deletes unreachable objects. `snapshotctl gc`
+  lost its misleading `-keep` flag.
+- `Events()` is documented as never closed.
+- Removed the remaining IBM license headers.
+
 ## [0.3.3] - 2026-12-18
 
 ### Fixed

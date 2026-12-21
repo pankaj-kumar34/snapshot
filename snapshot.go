@@ -48,6 +48,8 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 	}
 	start := time.Now()
 
+	s.maint.RLock()
+	defer s.maint.RUnlock()
 	w := s.writerFor(stream)
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -61,19 +63,23 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 	if err != nil {
 		return nil, err
 	}
+	stamp := loadStamp(s.dir, stream)
 	newEntries, skipped, err := scanRoot(absRoot, s.maxFileSize(), loadIgnore(absRoot))
 	if err != nil {
 		return nil, err
 	}
-	changed, err := s.captureChanged(ctx, absRoot, oldEntries, newEntries)
+	changed, err := s.captureChanged(ctx, absRoot, oldEntries, newEntries, stamp)
 	if err != nil {
 		return nil, err
 	}
 
 	if len(changed) == 0 && len(oldEntries) == len(newEntries) {
-		// Nothing changed: persist cache refresh (mtimes may have advanced).
+		// Nothing changed: refresh the cached stats (mtimes may have advanced)
+		// and let the racy stamp move on so re-read entries settle.
+		cache.replace(newEntries)
 		//nolint:errcheck // best-effort cache save; a miss only costs a full re-hash
 		cache.saveIfDirty(s.dir, stream)
+		advanceStamp(s.dir, stream, stamp, start.UnixNano(), cache.entries)
 		w.cache, w.cacheHead = cache, head
 		return &SnapshotResult{Duration: time.Since(start)}, nil
 	}
@@ -84,6 +90,7 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 		w.trees, w.treesHead = nil, ""
 		return nil, err
 	}
+	advanceStamp(s.dir, stream, stamp, start.UnixNano(), cache.entries)
 	w.cache, w.cacheHead = cache, res.Commit
 	return res, nil
 }
@@ -129,7 +136,7 @@ func (s *Store) commitSnapshot(
 	if err != nil {
 		return nil, wrapCommitErr(err)
 	}
-	if err := writeRef(s.dir, stream, commitHash); err != nil {
+	if err := writeRefDur(s.dir, stream, commitHash, s.dur); err != nil {
 		return nil, wrapCommitErr(err)
 	}
 	if s.dur == DurabilityAlways {
@@ -219,7 +226,7 @@ func (s *Store) loadEntriesFor(w *streamWriter, stream string) ([]Entry, *statCa
 	if cache == nil || head == "" || w.cacheHead != head {
 		cache = loadStatCache(s.dir, stream)
 		if head != "" && !cache.valid {
-			m, err := readCommitMeta(s.dir, head)
+			m, err := s.readCommitMetaStore(head)
 			if err != nil {
 				return nil, cache, head, err
 			}
@@ -306,11 +313,14 @@ func (sc *scanContext) handleEntry(
 	if info.Mode()&0o111 != 0 {
 		mode = modeExecutable
 	}
+	ctime, ino := fileIdentity(path, info)
 	*entries = append(*entries, Entry{
 		Path:  filepath.ToSlash(rel),
 		Mode:  mode,
 		Size:  info.Size(),
 		MTime: info.ModTime().UnixNano(),
+		CTime: ctime,
+		Ino:   ino,
 	})
 	return nil
 }
@@ -332,23 +342,31 @@ func (sc *scanContext) handleSymlink(
 		return nil
 	}
 	_ = d
+	ctime, ino := fileIdentity(path, info)
 	*entries = append(*entries, Entry{
 		Path:    filepath.ToSlash(rel),
 		Mode:    modeSymlink,
 		Hash:    hash,
 		Size:    int64(len(target)),
 		MTime:   info.ModTime().UnixNano(),
+		CTime:   ctime,
+		Ino:     ino,
 		Content: data,
 	})
 	return nil
 }
 
 // captureChanged reads and hashes only files whose stat differs from old.
-// Files whose size, mode, and mtime all match the previous snapshot are
-// assumed unchanged: their cached hash is reused without reading content.
+// Files whose size, mode, mtime, ctime and inode all match the previous
+// snapshot are assumed unchanged: their cached hash is reused without reading
+// content. Files whose timestamps are not older than the snapshot that cached
+// them (the "racy clean" case: the file may have been rewritten inside the same
+// clock tick) are always re-read.
 // It mutates newEntries in place, filling Hash (and Content for changed
 // files). Returns the set of changed paths.
-func (s *Store) captureChanged(ctx context.Context, root string, old, cur []Entry) (map[string]struct{}, error) {
+func (s *Store) captureChanged(
+	ctx context.Context, root string, old, cur []Entry, stamp int64,
+) (map[string]struct{}, error) {
 	oldByPath := make(map[string]Entry, len(old))
 	for _, e := range old {
 		oldByPath[e.Path] = e
@@ -360,7 +378,7 @@ func (s *Store) captureChanged(ctx context.Context, root string, old, cur []Entr
 	for i := range cur {
 		e := &cur[i]
 		o, existed := oldByPath[e.Path]
-		if s.reuseOrCapture(e, &o, existed, changed) {
+		if reuseOrCapture(e, &o, existed, changed, stamp) {
 			continue
 		}
 		pending = append(pending, readJob{e: e, o: o, existed: existed})
@@ -465,10 +483,11 @@ func (s *Store) readEntriesParallel(ctx context.Context, root string, jobs []rea
 }
 
 // reuseOrCapture short-circuits symlinks and stat-cache hits; returns true
-// when the entry was fully handled.
-func (s *Store) reuseOrCapture(e, o *Entry, existed bool, changed map[string]struct{}) bool {
+// when the entry was fully handled. stamp is the time the cached snapshot
+// started (UnixNano, 0 = unknown) and is used for the racy-clean check.
+func reuseOrCapture(e, o *Entry, existed bool, changed map[string]struct{}, stamp int64) bool {
 	if e.Mode != modeSymlink {
-		if existed && o.Size == e.Size && o.Mode == e.Mode && o.MTime == e.MTime && o.Hash != "" {
+		if existed && statUnchanged(o, e) && !racyClean(o, stamp) && o.Hash != "" {
 			e.Hash = o.Hash // stat-cache hit: skip the read
 			return true
 		}
@@ -482,6 +501,25 @@ func (s *Store) reuseOrCapture(e, o *Entry, existed bool, changed map[string]str
 		changed[e.Path] = struct{}{}
 	}
 	return true
+}
+
+// statUnchanged reports whether every stat field in the cache identity still
+// matches the freshly scanned entry. A difference in any of them means the file
+// must be re-read and re-hashed.
+func statUnchanged(old, cur *Entry) bool {
+	return old.Size == cur.Size && old.Mode == cur.Mode && old.MTime == cur.MTime &&
+		old.CTime == cur.CTime && old.Ino == cur.Ino
+}
+
+// racyClean reports whether a stat-cache hit may be stale because the file's
+// timestamps are not older than the snapshot that cached it: the content could
+// have been rewritten inside the same timestamp tick as the cached read.
+// Such entries are re-hashed instead of trusted (git's "racy clean" rule).
+func racyClean(o *Entry, stamp int64) bool {
+	if stamp == 0 || o.CTime == 0 {
+		return false // no stamp recorded, or no ctime on this platform
+	}
+	return o.MTime >= stamp || o.CTime >= stamp
 }
 
 // markDeletions records paths present before but absent now.
@@ -509,7 +547,15 @@ func stripContent(entries []Entry) []Entry {
 
 // writeCommit serializes and stores a commit object.
 func (s *Store) writeCommit(stream, tree, parent string, filesChanged int, bytesChanged int64) (string, error) {
-	now := time.Now().UTC()
+	return s.writeCommitAt(stream, tree, parent, filesChanged, bytesChanged, time.Now())
+}
+
+// writeCommitAt is writeCommit with an explicit commit time (used by Prune to
+// preserve the original timestamps of rewritten commits).
+func (s *Store) writeCommitAt(
+	stream, tree, parent string, filesChanged int, bytesChanged int64, at time.Time,
+) (string, error) {
+	now := at.UTC()
 	var buf bytes.Buffer
 	buf.WriteString("tree ")
 	buf.WriteString(tree)
@@ -537,18 +583,6 @@ type CommitMeta struct {
 	Time         time.Time
 	FilesChanged int
 	BytesChanged int64
-}
-
-func readCommitMeta(dir, hash string) (*CommitMeta, error) {
-	data, err := os.ReadFile(objectPath(dir, hash))
-	if err != nil {
-		return nil, err
-	}
-	payload, err := newZlibReader(data)
-	if err != nil {
-		return nil, err
-	}
-	return parseCommitPayload(hash, payload)
 }
 
 // readCommitMetaStore reads commit metadata through the pack-aware object

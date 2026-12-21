@@ -46,7 +46,7 @@ Restore
   restore-path [-force] <id> <path> <target>
 
 Maintenance
-  gc [-keep N] [-dry-run]     drop old snapshots and unreachable objects
+  gc [-dry-run]               delete unreachable objects (never removes snapshots)
   prune -keep N               rewrite history keeping the newest N
   pack                        consolidate loose objects into a packfile
 
@@ -340,17 +340,15 @@ func cmdRestorePath(ctx context.Context, s *snapshot.Store, stream string, a []s
 
 func cmdGC(ctx context.Context, s *snapshot.Store, a []string) error {
 	fl := flag.NewFlagSet("gc", flag.ContinueOnError)
-	keep := fl.Int("keep", 10, "keep at least N newest snapshots per stream")
 	dry := fl.Bool("dry-run", false, "report only")
 	if err := fl.Parse(a); err != nil {
 		return err
 	}
-	r, err := s.GC(ctx, snapshot.GCOptions{KeepPerStream: *keep, DryRun: *dry})
+	r, err := s.GC(ctx, snapshot.GCOptions{DryRun: *dry})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("dry-run=%v snapshots_pruned=%d objects_deleted=%d bytes_reclaimed=%d\n",
-		r.DryRun, len(r.SnapshotsPruned), r.ObjectsDeleted, r.BytesReclaimed)
+	fmt.Printf("dry-run=%v objects_deleted=%d bytes_reclaimed=%d\n", r.DryRun, r.ObjectsDeleted, r.BytesReclaimed)
 	return nil
 }
 
@@ -517,7 +515,7 @@ func demo(ctx context.Context) error {
 		return err
 	}
 	fmt.Printf("verify: %d objects OK\n", n)
-	g, err := s.GC(ctx, snapshot.GCOptions{KeepPerStream: 10, DryRun: true})
+	g, err := s.GC(ctx, snapshot.GCOptions{DryRun: true})
 	if err != nil {
 		return err
 	}

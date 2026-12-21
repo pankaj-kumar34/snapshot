@@ -17,6 +17,13 @@ type Entry struct {
 	// MTime is the file modification time in nanoseconds (0 = unknown).
 	// Used by the stat-cache to skip unchanged files.
 	MTime int64 `json:",omitempty"`
+	// CTime is the inode change time in nanoseconds (0 = platform cannot
+	// report it). Every write and every utimes call advances it, so a content
+	// edit that preserves size and mtime is still detected.
+	CTime int64 `json:",omitempty"`
+	// Ino is the inode number (0 = unknown). It catches a file replaced by a
+	// rename or recreated with a backdated mtime.
+	Ino uint64 `json:",omitempty"`
 
 	// Content is populated in-memory during Snapshot for changed files only;
 	// never serialized to the stat-cache.

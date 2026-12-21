@@ -151,8 +151,15 @@ func (h *Harness) ChangedSince(ctx context.Context, cpID string) (bool, *Checkpo
 	if err != nil {
 		return false, nil, err
 	}
-	changed := cp.ID != "" && cp.ID != cpID
-	return changed, cp, nil
+	// An empty cp.ID means "no new snapshot"; the worktree then equals the
+	// current head, which may still differ from the checkpoint asked about.
+	head := cp.ID
+	if head == "" {
+		if head, err = h.latestID(ctx); err != nil {
+			return false, nil, err
+		}
+	}
+	return head != "" && head != cpID, cp, nil
 }
 
 // History lists checkpoints newest-first.

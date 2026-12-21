@@ -2,6 +2,8 @@ package snapshot
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -28,7 +30,8 @@ type Event struct {
 }
 
 // Events returns a channel receiving store events. The channel is created on
-// first call and shared; it is closed when the Store is closed.
+// first call and shared. It is never closed; stop reading when you stop the
+// Store or the watcher.
 func (s *Store) Events() <-chan Event {
 	s.evOnce.Do(func() {
 		s.evCh = make(chan Event, eventBufferSize)
@@ -106,7 +109,9 @@ func (s *Store) handleEvent(
 	ev fsnotify.Event, stream, root string, w *fsnotify.Watcher, st *watchState, opts WatchOpts,
 ) {
 	if ev.Op&fsnotify.Create != 0 {
-		st.ign = loadIgnore(root)
+		if filepath.Base(ev.Name) == ".gitignore" {
+			st.ign = loadIgnore(root) // only re-parse when an ignore file appears
+		}
 		if isDir(ev.Name) {
 			if err := addRecursive(w, root, st.ign, ev.Name); err != nil {
 				s.emit(Event{Kind: EventWatcherError, Stream: stream, Err: err})
@@ -150,6 +155,12 @@ func (s *Store) watchLoop(
 				return nil
 			}
 			s.emit(Event{Kind: EventWatcherError, Stream: stream, Err: err})
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				// Events were lost: schedule a snapshot to catch up.
+				st.mu.Lock()
+				st.timer.Reset(opts.Debounce)
+				st.mu.Unlock()
+			}
 		case <-st.timer.C:
 			res, err := s.Snapshot(ctx, stream, root)
 			st.mu.Lock()

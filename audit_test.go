@@ -87,7 +87,7 @@ func TestInMemoryCacheInvalidatedWhenHeadMoves(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Move the head behind the in-memory cache's back.
-	if err := writeRef(s.dir, "main", r1.Commit); err != nil {
+	if err := writeRefDur(s.dir, "main", r1.Commit, DurabilityFast); err != nil {
 		t.Fatal(err)
 	}
 	w := s.writerFor("main")

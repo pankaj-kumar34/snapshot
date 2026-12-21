@@ -35,20 +35,15 @@ func (e *pruneError) Error() string {
 	return "snapshot: pruning would rewrite ancestry; pass RetentionPolicy.AllowRewrite=true to allow"
 }
 
-// Prune truncates each stream's history from the oldest end, keeping the
-// newest KeepLast (and anything younger than KeepYoungerThan). Because
-// snapshots form a parent chain, pruning the tail requires rewriting the
-// parent pointer of the new oldest commit — changing its ID. All downstream
-// IDs are unaffected (IDs hash content + parent; rewriting only the tail
-// boundary commit changes that one ID and everything that lists it as
-// parent, i.e. the entire retained chain).
+// Prune truncates each stream's history from the oldest end. A stream keeps
+// the newest KeepLast snapshots and every snapshot younger than
+// KeepYoungerThan (whichever retains more); the head is always kept.
 //
-// To keep IDs stable for the retained chain, the rewrite is instead done by
-// creating a NEW commit for the boundary with parent="" and updating the
-// ref chain: pruned commits' IDs die (returned in Mapping with their
-// replacement), but the newest snapshot ID — the one harnesses hold — never
-// changes. This is the key property: agents/harnesses only ever reference
-// the head or recent snapshots, and those survive verbatim.
+// Because snapshots form a parent chain, truncating the tail changes the
+// parent of the oldest retained commit and therefore the ID of every retained
+// commit, head included. Commits are rewritten with their original tree,
+// timestamp and change counts. The old-to-new translation is returned in
+// PruneResult.Mapping; callers holding snapshot IDs must remap them.
 func (s *Store) Prune(ctx context.Context, policy RetentionPolicy) (*PruneResult, error) {
 	if !policy.AllowRewrite {
 		return nil, ErrRewriteDisabled
@@ -56,6 +51,8 @@ func (s *Store) Prune(ctx context.Context, policy RetentionPolicy) (*PruneResult
 	if err := s.checkOpen(); err != nil {
 		return nil, err
 	}
+	s.maint.Lock()
+	defer s.maint.Unlock()
 	streams, err := listStreams(s.dir)
 	if err != nil {
 		return nil, err
@@ -124,15 +121,9 @@ func (s *Store) pruneStream(
 	if len(chain) == 0 {
 		return nil
 	}
-	keep := policy.KeepLast
-	if keep <= 0 && !cutoff.IsZero() {
-		keep = len(chain)
-		for i, m := range chain {
-			if m.Time.Before(cutoff) {
-				keep = i
-				break
-			}
-		}
+	keep, ok := retainCount(chain, policy, cutoff)
+	if !ok {
+		return nil // no retention criteria: nothing to prune
 	}
 	if keep >= len(chain) {
 		return nil // nothing to prune
@@ -147,7 +138,7 @@ func (s *Store) pruneStream(
 	// remain valid and Mapping lets them translate.
 	newIDs := make([]string, keep)
 	boundary := chain[keep-1]
-	nb, err := s.writeCommitTruncated(stream, boundary.Tree)
+	nb, err := s.rewriteCommit(boundary, "")
 	if err != nil {
 		return err
 	}
@@ -159,7 +150,7 @@ func (s *Store) pruneStream(
 		}
 		newIDs[i] = nh
 	}
-	if err := writeRef(s.dir, stream, newIDs[0]); err != nil {
+	if err := writeRefDur(s.dir, stream, newIDs[0], s.dur); err != nil {
 		return err
 	}
 	for i := 0; i < keep; i++ {
@@ -174,45 +165,31 @@ func (s *Store) pruneStream(
 	return ctx.Err()
 }
 
-// writeCommitTruncated writes a commit with parent="" for the boundary.
-func (s *Store) writeCommitTruncated(stream, tree string) (string, error) {
-	return s.writeCommit(stream, tree, "", 0, 0)
-}
-
-// rewriteCommit re-creates commit m with a new parent ID.
+// rewriteCommit re-creates commit m with a new parent ID, preserving its tree,
+// timestamp, stream and change counts.
 func (s *Store) rewriteCommit(m *CommitMeta, newParent string) (string, error) {
-	now := m.Time
-	var commit string
-	commit = "tree " + m.Tree + "\n"
-	if newParent != "" {
-		commit += "parent " + newParent + "\n"
-	}
-	commit += "author snapshot <snapshot@localhost> " + itoa(now.Unix()) + " +0000\n"
-	commit += "committer snapshot <snapshot@localhost> " + itoa(now.Unix()) + " +0000\n"
-	commit += "\nsnapshot\n\nSnapshot-Stream: " + m.Stream + "\n"
-	return s.writeObject(kindCommit, []byte(commit))
-}
-
-func itoa(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
+	return s.writeCommitAt(m.Stream, m.Tree, newParent, m.FilesChanged, m.BytesChanged, m.Time)
 }
 
 var _ = filepath.Join
+
+// retainCount returns how many of the newest commits (chain is newest-first)
+// a policy keeps. ok is false when the policy sets no criteria.
+func retainCount(chain []*CommitMeta, policy RetentionPolicy, cutoff time.Time) (int, bool) {
+	if policy.KeepLast <= 0 && cutoff.IsZero() {
+		return 0, false
+	}
+	keep := policy.KeepLast
+	if !cutoff.IsZero() {
+		// every snapshot at least as new as the cutoff (a prefix of the chain)
+		younger := len(chain)
+		for i, m := range chain {
+			if m.Time.Before(cutoff) {
+				younger = i
+				break
+			}
+		}
+		keep = max(keep, younger)
+	}
+	return keep, true
+}

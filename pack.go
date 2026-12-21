@@ -1,9 +1,3 @@
-// IBM Confidential OCO Source Materials
-// event-notifications PID 5900AMC © Copyright IBM Corp. 2026
-// The source code for this program is not published or otherwise
-// divested of its trade secrets, irrespective of what has
-// been deposited with the U.S. Copyright Office.
-
 package snapshot
 
 import (
@@ -23,6 +17,11 @@ import (
 
 // PackThreshold is the loose-object count that triggers packing.
 const PackThreshold = 512
+
+// packMaxBytes bounds one pack's in-memory size; remaining loose objects are
+// left for the next Pack call. It also keeps offsets within the 32-bit idx
+// offset table.
+const packMaxBytes = 256 << 20
 
 // packHeader is the git packfile magic.
 const packHeader = "PACK"
@@ -65,10 +64,15 @@ func (s *Store) Pack(ctx context.Context) (*PackResult, error) {
 	if len(loose) < PackThreshold {
 		return &PackResult{}, nil
 	}
-	res, err := s.writePack(loose)
+	res, loose, err := s.writePack(loose)
 	if err != nil {
 		return nil, err
 	}
+	// Make the new pack visible to readers before any loose object goes away,
+	// so a concurrent read never sees neither copy.
+	s.mu.Lock()
+	s.packs = nil
+	s.mu.Unlock()
 	// remove now-packed loose objects
 	for _, hash := range loose {
 		if err := os.Remove(objectPath(s.dir, hash)); err != nil && !os.IsNotExist(err) {
@@ -76,9 +80,6 @@ func (s *Store) Pack(ctx context.Context) (*PackResult, error) {
 		}
 	}
 	s.prunEmptyFanout()
-	s.mu.Lock()
-	s.packs = nil // force repack discovery on next read
-	s.mu.Unlock()
 	return res, nil
 }
 
@@ -112,32 +113,41 @@ func (s *Store) listLooseObjects(ctx context.Context) ([]string, error) {
 }
 
 // writePack writes pack-<sha>.pack and pack-<sha>.idx atomically.
-func (s *Store) writePack(hashes []string) (*PackResult, error) {
+// It packs a prefix of hashes (bounded by packMaxBytes) and returns the hashes
+// that were actually packed.
+func (s *Store) writePack(hashes []string) (*PackResult, []string, error) {
 	var objs []packedObj
-	var buf bytes.Buffer
-
-	// header: "PACK" + version 2 + count
-	var header [12]byte
-	copy(header[0:4], packHeader)
-	binary.BigEndian.PutUint32(header[4:8], 2)
-	binary.BigEndian.PutUint32(header[8:12], uint32(len(hashes))) //nolint:gosec // count bounded
-	buf.Write(header[:])
+	var body bytes.Buffer
+	const headerLen = 12
 
 	for _, hash := range hashes {
+		if body.Len() >= packMaxBytes {
+			break
+		}
 		data, err := os.ReadFile(objectPath(s.dir, hash))
 		if err != nil {
-			return nil, fmt.Errorf("snapshot: pack read %s: %w", hash, err)
+			return nil, nil, fmt.Errorf("snapshot: pack read %s: %w", hash, err)
 		}
 		kind, payload, err := parseLooseObject(data)
 		if err != nil {
-			return nil, fmt.Errorf("snapshot: pack parse %s: %w", hash, err)
+			return nil, nil, fmt.Errorf("snapshot: pack parse %s: %w", hash, err)
 		}
-		offset := uint64(buf.Len()) //nolint:gosec // bounded by memory
-		if err := writePackedObject(&buf, kind, payload); err != nil {
-			return nil, err
+		offset := uint64(headerLen + body.Len()) //nolint:gosec // bounded by packMaxBytes
+		if err := writePackedObject(&body, kind, payload); err != nil {
+			return nil, nil, err
 		}
 		objs = append(objs, packedObj{hash: hash, kind: kind, offset: offset})
 	}
+	packed := hashes[:len(objs)]
+
+	// header: "PACK" + version 2 + count
+	var buf bytes.Buffer
+	var header [headerLen]byte
+	copy(header[0:4], packHeader)
+	binary.BigEndian.PutUint32(header[4:8], 2)
+	binary.BigEndian.PutUint32(header[8:12], uint32(len(objs))) //nolint:gosec // count bounded
+	buf.Write(header[:])
+	buf.Write(body.Bytes())
 
 	// trailer: SHA-1 of everything above
 	sum := sha1.Sum(buf.Bytes()) //nolint:gosec // git pack trailer is SHA-1 by spec
@@ -147,26 +157,32 @@ func (s *Store) writePack(hashes []string) (*PackResult, error) {
 	packPath := filepath.Join(s.dir, "objects", "pack", packName+".pack")
 	idxPath := filepath.Join(s.dir, "objects", "pack", packName+".idx")
 	if err := os.MkdirAll(filepath.Dir(packPath), dirPerm); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := atomicWrite(packPath, buf.Bytes()); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// index: sorted by hash, fanout table + entries + trailer
 	idx, err := buildPackIdx(objs, buf.Bytes(), sum)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := atomicWrite(idxPath, idx); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	// The pack and idx must be durable before their loose originals go away.
+	if s.dur != DurabilityFast {
+		if err := syncDir(filepath.Dir(packPath)); err != nil {
+			return nil, nil, err
+		}
 	}
 	return &PackResult{
 		PackFile:      packPath,
 		IdxFile:       idxPath,
 		ObjectsPacked: len(objs),
 		BytesPacked:   int64(buf.Len()),
-	}, nil
+	}, packed, nil
 }
 
 // packObjType mirrors git pack object type codes.
@@ -297,6 +313,10 @@ func atomicWrite(path string, data []byte) error {
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil { // durable before the rename publishes it
 		tmp.Close()
 		return err
 	}

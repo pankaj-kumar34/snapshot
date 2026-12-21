@@ -1,9 +1,3 @@
-// IBM Confidential OCO Source Materials
-// event-notifications PID 5900AMC © Copyright IBM Corp. 2026
-// The source code for this program is not published or otherwise
-// divested of its trade secrets, irrespective of what has
-// been deposited with the U.S. Copyright Office.
-
 package snapshot
 
 import (
@@ -100,18 +94,38 @@ func (s *Store) writeObject(kind objectKind, data []byte) (string, error) {
 // Lookup order: loose in the store, then packfiles, then registered
 // alternates (e.g. the repository's .git/objects).
 func (s *Store) readObject(hash string) ([]byte, error) {
-	// loose first
+	raw, err := s.readRawObject(hash)
+	if err != nil {
+		return nil, err
+	}
+	return stripObjectHeader(raw, hash)
+}
+
+// readFramed returns the decompressed, git-framed ("<kind> <size>\0" + payload)
+// bytes of an object from wherever it lives (loose, packed or alternate).
+func (s *Store) readFramed(hash string) ([]byte, error) {
+	raw, err := s.readRawObject(hash)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > 0 && raw[0] == 0x78 { // zlib magic; packed reads are already inflated
+		return decompress(raw)
+	}
+	return raw, nil
+}
+
+// readRawObject finds an object: loose first, then packfiles, then alternates.
+// Loose/alternate data is zlib-compressed; packed data arrives inflated.
+func (s *Store) readRawObject(hash string) ([]byte, error) {
 	if data, err := os.ReadFile(objectPath(s.dir, hash)); err == nil {
-		return stripObjectHeader(data, hash)
+		return data, nil
 	}
-	// then packfiles (payload arrives already decompressed and git-framed)
 	if packed, perr := s.readFromPack(hash); perr == nil {
-		return stripObjectHeader(packed, hash)
+		return packed, nil
 	}
-	// then alternates (compressed loose format)
 	for _, alt := range s.altDirs {
 		if altData, aerr := os.ReadFile(altObjectPath(alt, hash)); aerr == nil {
-			return stripObjectHeader(altData, hash)
+			return altData, nil
 		}
 	}
 	return nil, os.ErrNotExist

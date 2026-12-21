@@ -1,9 +1,3 @@
-// IBM Confidential OCO Source Materials
-// event-notifications PID 5900AMC © Copyright IBM Corp. 2026
-// The source code for this program is not published or otherwise
-// divested of its trade secrets, irrespective of what has
-// been deposited with the U.S. Copyright Office.
-
 package snapshot
 
 import (
@@ -13,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 )
 
@@ -85,7 +78,7 @@ func (s *Sink) replicateStream(ctx context.Context, store *Store, stream, head s
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		m, err := readCommitMeta(store.dir, hash)
+		m, err := store.readCommitMetaStore(hash)
 		if err != nil {
 			if os.IsNotExist(err) {
 				break
@@ -105,68 +98,54 @@ func (s *Sink) replicateStream(ctx context.Context, store *Store, stream, head s
 		if err := s.copyObject(store, c.Tree); err != nil {
 			return err
 		}
-		entries, err := store.readTreeRecursive(c.Tree)
-		if err != nil {
-			continue // unreadable tree: next snapshot retries
-		}
-		if err := s.markTreeHierarchyAt(store, c.Tree); err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if err := s.copyObject(store, e.Hash); err != nil {
-				return err
-			}
+		if err := s.copyTree(store, c.Tree); err != nil {
+			return fmt.Errorf("snapshot: replicate %s: %w", c.Hash, err)
 		}
 	}
 	return s.copyRef(store, stream, head)
 }
 
-// markTreeHierarchyAt copies nested tree objects (directories) that
-// readTreeRecursive does not surface as leaves.
-func (s *Sink) markTreeHierarchyAt(store *Store, treeHash string) error {
+// copyTree copies a tree object and everything beneath it (sub-trees and
+// blobs). Any unreadable object is an error: the stream must not be marked
+// replicated with a hole in it.
+func (s *Sink) copyTree(store *Store, treeHash string) error {
+	if err := s.copyObject(store, treeHash); err != nil {
+		return err
+	}
 	data, err := store.readObject(treeHash)
 	if err != nil {
-		return nil //nolint:nilerr // unreadable subtree retried next snapshot
+		return fmt.Errorf("read tree %s: %w", treeHash, err)
 	}
 	for len(data) > 0 {
 		sp := bytesIndexByte(data, ' ')
 		if sp < 0 {
-			return nil
+			return fmt.Errorf("corrupt tree %s", treeHash)
 		}
 		nul := bytesIndexByte(data[sp+1:], 0)
-		if nul < 0 {
-			return nil
+		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
+			return fmt.Errorf("corrupt tree %s", treeHash)
 		}
 		mode := string(data[:sp])
-		raw := data[sp+2+nul : sp+2+nul+sha1RawLen]
-		if len(data) < sp+2+nul+sha1RawLen {
-			return nil
-		}
+		child := encodeHex(data[sp+2+nul : sp+2+nul+sha1RawLen])
 		data = data[sp+2+nul+sha1RawLen:]
-		sub := encodeHex(raw)
 		if mode == "40000" {
-			if err := s.copyObject(store, sub); err != nil {
+			if err := s.copyTree(store, child); err != nil {
 				return err
 			}
-			if err := s.markTreeHierarchyAt(store, sub); err != nil {
-				return err
-			}
-		} else if err := s.copyObject(store, sub); err != nil {
+		} else if err := s.copyObject(store, child); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// copyObject copies one loose object to the sink if not already present.
+// copyObject copies one object to the sink if not already present. Loose
+// objects are copied byte for byte; packed and alternate-backed objects are
+// re-written as loose objects so the sink is self-contained.
 func (s *Sink) copyObject(store *Store, hash string) error {
 	dst := objectPath(s.dir, hash)
 	if _, err := os.Stat(dst); err == nil {
 		return nil // dedup at destination
-	}
-	srcPath := objectPath(store.dir, hash)
-	if _, err := os.Stat(srcPath); err != nil {
-		return nil // object lives in an alternate; skip silently
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), dirPerm); err != nil {
 		return err
@@ -177,18 +156,24 @@ func (s *Sink) copyObject(store *Store, hash string) error {
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(tmp, src); err != nil {
+
+	if src, oerr := os.Open(objectPath(store.dir, hash)); oerr == nil {
+		_, cerr := io.Copy(tmp, src)
 		src.Close()
-		tmp.Close()
-		return err
-	}
-	if err := src.Close(); err != nil {
-		tmp.Close()
-		return err
+		if cerr != nil {
+			tmp.Close()
+			return cerr
+		}
+	} else {
+		framed, rerr := store.readFramed(hash)
+		if rerr != nil {
+			tmp.Close()
+			return fmt.Errorf("object %s: %w", hash, rerr)
+		}
+		if cerr := compressTo(tmp, framed, DurabilityFast); cerr != nil {
+			tmp.Close()
+			return cerr
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return err
@@ -196,57 +181,88 @@ func (s *Sink) copyObject(store *Store, hash string) error {
 	return os.Rename(tmpName, dst)
 }
 
-// copyRef writes a stream head ref at the destination.
+// copyRef writes a stream head ref at the destination (atomically).
 func (s *Sink) copyRef(_ *Store, stream, hash string) error {
-	refDir := filepath.Join(s.dir, "refs", "streams")
-	if err := os.MkdirAll(refDir, dirPerm); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(refDir, safeRefName(stream)), []byte(hash+"\n"), filePerm)
+	return writeRefDur(s.dir, stream, hash, DurabilityCheckpoint)
 }
 
-// safeRefName sanitizes a stream name for the filesystem.
-func safeRefName(stream string) string {
-	r := strings.NewReplacer("/", "_", "\\", "_", "..", "_")
-	return r.Replace(stream)
-}
-
-// VerifySink checks that every object reachable from the sink's refs exists.
-func (s *Sink) VerifySink(ctx context.Context, store *Store) (int, error) {
+// VerifySink checks, using only the sink's own files, that every commit,
+// tree and blob reachable from the sink's refs exists. It returns the number
+// of distinct objects checked.
+func (s *Sink) VerifySink(ctx context.Context, _ *Store) (int, error) {
 	streams, err := listStreams(s.dir)
 	if err != nil {
 		return 0, err
 	}
-	checked := 0
+	seen := map[string]bool{}
 	for _, stream := range streams {
-		if ctx.Err() != nil {
-			return checked, ctx.Err()
-		}
-		data, err := os.ReadFile(filepath.Join(s.dir, "refs", "streams", safeRefName(stream)))
+		hash, err := readRef(s.dir, stream)
 		if err != nil {
 			continue
 		}
-		hash := strings.TrimSpace(string(data))
-		for hash != "" {
+		for hash != "" && !seen[hash] {
+			if err := ctx.Err(); err != nil {
+				return len(seen), err
+			}
 			m, err := s.readCommitMetaSink(hash)
 			if err != nil {
-				return checked, fmt.Errorf("sink commit %s: %w", hash, err)
+				return len(seen), fmt.Errorf("sink commit %s: %w", hash, err)
 			}
-			checked++
-			entries, err := store.readTreeRecursive(m.Tree)
-			if err != nil {
-				return checked, err
-			}
-			for _, e := range entries {
-				if _, err := os.Stat(objectPath(s.dir, e.Hash)); err != nil {
-					return checked, fmt.Errorf("sink missing blob %s: %w", e.Hash, err)
-				}
-				checked++
+			seen[hash] = true
+			if err := s.verifyTreeSink(m.Tree, seen); err != nil {
+				return len(seen), err
 			}
 			hash = m.Parent
 		}
 	}
-	return checked, nil
+	return len(seen), nil
+}
+
+// verifyTreeSink walks a tree stored in the sink, requiring every entry exist.
+func (s *Sink) verifyTreeSink(treeHash string, seen map[string]bool) error {
+	if seen[treeHash] {
+		return nil
+	}
+	data, err := s.readPayloadSink(treeHash)
+	if err != nil {
+		return fmt.Errorf("sink tree %s: %w", treeHash, err)
+	}
+	seen[treeHash] = true
+	for len(data) > 0 {
+		sp := bytesIndexByte(data, ' ')
+		if sp < 0 {
+			return fmt.Errorf("sink tree %s corrupt", treeHash)
+		}
+		nul := bytesIndexByte(data[sp+1:], 0)
+		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
+			return fmt.Errorf("sink tree %s corrupt", treeHash)
+		}
+		mode := string(data[:sp])
+		child := encodeHex(data[sp+2+nul : sp+2+nul+sha1RawLen])
+		data = data[sp+2+nul+sha1RawLen:]
+		if mode == "40000" {
+			if err := s.verifyTreeSink(child, seen); err != nil {
+				return err
+			}
+			continue
+		}
+		if !seen[child] {
+			if _, err := os.Stat(objectPath(s.dir, child)); err != nil {
+				return fmt.Errorf("sink missing blob %s: %w", child, err)
+			}
+			seen[child] = true
+		}
+	}
+	return nil
+}
+
+// readPayloadSink returns an object's payload (header stripped) from the sink.
+func (s *Sink) readPayloadSink(hash string) ([]byte, error) {
+	data, err := os.ReadFile(objectPath(s.dir, hash))
+	if err != nil {
+		return nil, err
+	}
+	return stripObjectHeader(data, hash)
 }
 
 // readCommitMetaSink reads commit metadata from the sink's own objects.

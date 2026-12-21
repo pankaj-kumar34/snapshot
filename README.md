@@ -15,7 +15,7 @@ git --git-dir .snapshot log refs/streams/main
 Highlights:
 
 - **Library-first** public API, zero subprocesses
-- **Stat-cache incremental engine**: unchanged files are never read or hashed; an unchanged 10k-file repo snapshots in ~100ms
+- **Stat-cache incremental engine**: unchanged files are never read or hashed; an unchanged 10k-file repo snapshots in ~100ms. Edits are detected by size+mode+mtime+ctime+inode, plus a racy-clean rule for files rewritten within the same timestamp tick
 - **No idle churn**: the optional watcher scans only on filesystem events — a quiet tree costs zero CPU/IO
 - **True rollback**: `Restore{Mirror: true}` deletes files not in the snapshot (merge mode available too)
 - **Permanent snapshot IDs**: GC never rewrites commit ancestry
@@ -38,7 +38,7 @@ snapshotctl ls HEAD              # files in a snapshot
 snapshotctl cat HEAD~1 path/to/file
 snapshotctl restore [-mirror] [-force] <id> <target>
 snapshotctl restore-path <id> <path> <target>
-snapshotctl gc [-keep N] [-dry-run] | prune -keep N | pack
+snapshotctl gc [-dry-run] | prune -keep N | pack
 snapshotctl git <args...>        # raw git plumbing against the store
 ```
 
@@ -155,7 +155,7 @@ _ = h.Prune(ctx, snapshot.RetentionPolicy{KeepLast: 50, AllowRewrite: true})
 
 1. **Crash-safe**: object writes are temp-file + atomic rename; a kill -9 between writes leaves the previous head intact and GC sweeps debris. (Tested: interrupted-snapshot recovery, corrupted stat-cache fallback.)
 2. **Concurrent-safe**: per-stream writer mutex; parallel streams run concurrently. Validated under `-race`.
-3. **Incremental**: files with matching size+mode+mtime reuse the cached hash without I/O; corrupt cache → full-scan fallback that still diffs correctly.
+3. **Incremental**: files with matching size+mode+mtime+ctime+inode reuse the cached hash without I/O; entries whose timestamps are not older than the last snapshot are re-read (git's racy-clean rule), so an edit that preserves size and mtime is still captured; corrupt cache → full-scan fallback that still diffs correctly.
 4. **Git-inspectable**: every snapshot is a real commit object with a real tree; verified with `git cat-file`/`ls-tree`/`log` in tests.
 5. **Restore-into-store refused**, path traversal rejected; symlinks captured git-style (mode 120000) and recreated on restore; mirror-restore never touches ignored dirs (the store survives full rollbacks inside the worktree).
 

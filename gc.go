@@ -13,11 +13,19 @@ import (
 
 // GCOptions configures garbage collection.
 type GCOptions struct {
-	// KeepPerStream retains at least this many newest snapshots per stream.
+	// KeepPerStream is ignored.
+	//
+	// Deprecated: GC never removes snapshots (their IDs are permanent); it only
+	// deletes objects unreachable from any stream head. Use Prune to drop old
+	// snapshots.
 	KeepPerStream int
-	// KeepDuration retains snapshots newer than this.
+	// KeepDuration is ignored.
+	//
+	// Deprecated: see KeepPerStream.
 	KeepDuration time.Duration
-	// MaxStoreBytes prunes oldest snapshot leaves until under this size (best effort).
+	// MaxStoreBytes is ignored.
+	//
+	// Deprecated: see KeepPerStream.
 	MaxStoreBytes int64
 	// DryRun reports what would be deleted without deleting.
 	DryRun bool
@@ -31,14 +39,16 @@ type GCResult struct {
 	DryRun          bool
 }
 
-// GC prunes snapshot leaves by retention policy, then deletes unreachable
-// objects. Pruned snapshots are removed from their stream's parent chain by
-// rewriting the surviving chain's refs only via leaf deletion: every surviving
-// commit keeps its original parent links, so snapshot IDs remain permanent.
+// GC deletes loose objects that are unreachable from every stream head (for
+// example blobs left behind by failed snapshots or by Prune) and stale temp
+// files. It never removes a snapshot or changes an ID. It excludes concurrent
+// snapshots while it runs.
 func (s *Store) GC(ctx context.Context, opts GCOptions) (*GCResult, error) {
 	if err := s.checkOpen(); err != nil {
 		return nil, err
 	}
+	s.maint.Lock()
+	defer s.maint.Unlock()
 	streams, err := listStreams(s.dir)
 	if err != nil {
 		return nil, err
@@ -174,6 +184,9 @@ func (s *Store) markTreeHierarchy(treeHash string, reachable map[string]bool) er
 	return nil
 }
 
+// staleTempAge is how old a ".tmp-*" file must be before GC deletes it.
+const staleTempAge = time.Hour
+
 // sweepResult carries sweep statistics.
 type sweepResult struct {
 	Deleted int
@@ -191,30 +204,7 @@ func sweepObjects(dir string, reachable map[string]bool, dryRun bool) (sweepResu
 		if d.IsDir() || !d.Type().IsRegular() {
 			return nil
 		}
-		name := d.Name()
-		parent := filepath.Base(filepath.Dir(path))
-		if strings.HasPrefix(parent, ".tmp") {
-			//nolint:gosec // best-effort temp cleanup; deletion failure is harmless
-			_ = os.Remove(path)
-			return nil
-		}
-		hash := parent + name
-		if len(hash) != sha1HexLen {
-			return nil
-		}
-		if !reachable[hash] {
-			if info, ierr := d.Info(); ierr == nil {
-				res.Bytes += info.Size()
-			}
-			res.Deleted++
-			if !dryRun {
-				//nolint:gosec // store-controlled path, validated hash layout
-				if err := os.Remove(path); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return sweepFile(path, d, reachable, dryRun, &res)
 	})
 	// prune empty fan-out dirs
 	if !dryRun {
@@ -230,6 +220,31 @@ func sweepObjects(dir string, reachable map[string]bool, dryRun bool) (sweepResu
 	return res, err
 }
 
+// sweepFile handles one regular file under objects/.
+func sweepFile(path string, d os.DirEntry, reachable map[string]bool, dryRun bool, res *sweepResult) error {
+	name := d.Name()
+	if strings.HasPrefix(name, ".tmp-") {
+		// Temp files of in-flight writers are young; only reap stale ones.
+		if info, ierr := d.Info(); ierr == nil && time.Since(info.ModTime()) > staleTempAge && !dryRun {
+			_ = os.Remove(path)
+		}
+		return nil
+	}
+	hash := filepath.Base(filepath.Dir(path)) + name
+	if len(hash) != sha1HexLen || reachable[hash] {
+		return nil
+	}
+	if info, ierr := d.Info(); ierr == nil {
+		res.Bytes += info.Size()
+	}
+	res.Deleted++
+	if dryRun {
+		return nil
+	}
+
+	return os.Remove(path)
+}
+
 // listStreams returns configured stream names from refs/streams.
 func listStreams(dir string) ([]string, error) {
 	refDir := filepath.Join(dir, "refs", "streams")
@@ -242,8 +257,11 @@ func listStreams(dir string) ([]string, error) {
 	}
 	var out []string
 	for _, e := range entries {
-		if !e.IsDir() {
-			out = append(out, e.Name())
+		if e.IsDir() {
+			continue
+		}
+		if name, ok := decodeStreamName(e.Name()); ok {
+			out = append(out, name)
 		}
 	}
 	sort.Strings(out)

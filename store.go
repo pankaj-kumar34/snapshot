@@ -32,6 +32,10 @@ type Store struct {
 	packs   []*packReader // lazily loaded packfile readers
 	lock    *flock
 	mu      sync.Mutex // guards per-stream writers map
+	// maint orders destructive maintenance (GC, Prune) against snapshots:
+	// Snapshot holds it shared, GC/Prune exclusively, so a sweep can never
+	// delete blobs written by a snapshot that has not published its ref yet.
+	maint   sync.RWMutex
 	writers map[string]*streamWriter
 	closed  bool
 	evOnce  sync.Once
