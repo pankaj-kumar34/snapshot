@@ -50,11 +50,11 @@ type HarnessOptions struct {
 	Stream string
 	// StoreDir overrides the store location (default "<worktree>/.snapshot").
 	StoreDir string
-	// Durability overrides the default (Checkpoint).
+	// Durability overrides the default (DurabilityCheckpoint).
 	Durability Durability
 	// NonBlocking makes store open fail instead of waiting on the flock.
 	NonBlocking bool
-	// MaxFileSize per-file capture limit (default 10MB, 0 = unlimited).
+	// MaxFileSize per-file capture limit (0 = default 10MB, <0 = unlimited).
 	MaxFileSize int64
 	// UseGitAlternates reads blobs already committed in <worktree>/.git/objects
 	// instead of storing duplicates. Writes still go to the snapshot store.
@@ -78,7 +78,9 @@ func NewHarness(worktree string, opts HarnessOptions) (*Harness, error) {
 	if opts.NonBlocking {
 		o = append(o, WithNonBlockingLock())
 	}
-	if opts.MaxFileSize != 0 {
+	if opts.MaxFileSize < 0 {
+		o = append(o, WithMaxFileSize(0))
+	} else if opts.MaxFileSize > 0 {
 		o = append(o, WithMaxFileSize(opts.MaxFileSize))
 	}
 	if opts.UseGitAlternates {
@@ -137,6 +139,9 @@ func (h *Harness) RollbackPath(ctx context.Context, cpID, path string) error {
 		id, err = h.latestID(ctx)
 		if err != nil {
 			return err
+		}
+		if id == "" {
+			return ErrNotFound
 		}
 	}
 	return h.store.RestorePath(ctx, id, path, h.root, RestoreOpts{Force: true})

@@ -218,13 +218,15 @@ func writeRegular(dst, mode string, data []byte) error {
 	if mode == modeExecutable {
 		perm = dirPerm
 	}
+	if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(dst); err != nil {
+			return err
+		}
+	}
 	if err := os.WriteFile(dst, data, perm); err != nil {
 		return err
 	}
-	if mode == modeExecutable {
-		return os.Chmod(dst, dirPerm)
-	}
-	return nil
+	return os.Chmod(dst, perm)
 }
 
 // RestorePath materializes a single file or directory from a snapshot into
@@ -241,17 +243,17 @@ func (s *Store) RestorePath(ctx context.Context, id, path, target string, opts R
 	if err != nil {
 		return err
 	}
+	rootMatch := path == "." || path == ""
 	prefix := strings.TrimSuffix(path, "/") + "/"
 	var sel []Entry
 	for _, e := range all {
-		matched := path == "." || path == "" || e.Path == path ||
-			(len(e.Path) > len(prefix) && e.Path[:len(prefix)] == prefix)
-		if matched {
+		inDir := !rootMatch && len(e.Path) > len(prefix) && e.Path[:len(prefix)] == prefix
+		if rootMatch || e.Path == path || inDir {
 			// single file: preserve its FULL path under target so
 			// restoring into the worktree overwrites in place; directory
 			// contents are re-rooted under the target
 			rel := e.Path
-			if e.Path != path {
+			if inDir {
 				rel = e.Path[len(prefix):]
 			}
 			sel = append(sel, Entry{Path: rel, Mode: e.Mode, Hash: e.Hash, Size: e.Size})
@@ -260,12 +262,7 @@ func (s *Store) RestorePath(ctx context.Context, id, path, target string, opts R
 	if len(sel) == 0 {
 		return fmt.Errorf("snapshot: path %q not in snapshot %s", path, id)
 	}
-	sub := &Store{dir: s.dir, dur: s.dur}
-	err = sub.restoreEntries(ctx, sel, target, opts)
-	if err != nil {
-		return err
-	}
-	return nil
+	return s.restoreEntries(ctx, sel, target, opts)
 }
 
 // restoreEntries writes pre-selected entries (already re-rooted) to target.
@@ -277,7 +274,7 @@ func (s *Store) restoreEntries(ctx context.Context, entries []Entry, target stri
 	if s.insideStore(absTarget) {
 		return errors.New("snapshot: refusing to restore into the store itself")
 	}
-	if err := os.MkdirAll(absTarget, dirPerm); err != nil {
+	if err := prepareRestoreTarget(absTarget, opts); err != nil {
 		return err
 	}
 	if err := s.writeTreeEntries(ctx, absTarget, entries); err != nil {

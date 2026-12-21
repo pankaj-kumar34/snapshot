@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // ignoreMatcher evaluates gitignore-style patterns against paths.
@@ -66,7 +67,23 @@ func compileGitignorePattern(pattern string, anchor, dirOnly bool) *regexp.Regex
 	}
 	segments := strings.Split(pattern, "/")
 	for i, seg := range segments {
-		if i > 0 {
+		if seg == "**" {
+			if i+1 < len(segments) {
+				// Matches zero or more intermediate directories (a/**/b matches a/b and a/x/b).
+				if i > 0 {
+					sb.WriteString("/(?:.*/)?")
+				} else {
+					sb.WriteString("(?:.*/)?")
+				}
+			} else {
+				if i > 0 {
+					sb.WriteString("/")
+				}
+				sb.WriteString(".*")
+			}
+			continue
+		}
+		if i > 0 && segments[i-1] != "**" {
 			sb.WriteString("/")
 		}
 		writeSegment(&sb, seg)
@@ -88,8 +105,7 @@ func writeSegment(sb *strings.Builder, seg string) {
 		return
 	}
 	// handle a/**/*.b style: '*' within segment must not cross '/'
-	i := 0
-	for i < len(seg) {
+	for i := 0; i < len(seg); {
 		c := seg[i]
 		switch c {
 		case '*':
@@ -108,8 +124,13 @@ func writeSegment(sb *strings.Builder, seg string) {
 			sb.WriteString("[^/]")
 			i++
 		default:
-			sb.WriteString(regexp.QuoteMeta(string(c)))
-			i++
+			r := rune(c)
+			width := 1
+			if c >= utf8.RuneSelf {
+				r, width = utf8.DecodeRuneInString(seg[i:])
+			}
+			sb.WriteString(regexp.QuoteMeta(string(r)))
+			i += width
 		}
 	}
 }
@@ -146,4 +167,37 @@ func loadIgnore(root string) *ignoreMatcher {
 		extra = strings.Split(string(data), "\n")
 	}
 	return newIgnoreMatcher(extra)
+}
+
+// cachedIgnore holds a compiled ignoreMatcher along with the .gitignore stat
+// signature it was built from.
+type cachedIgnore struct {
+	root    string
+	exists  bool
+	size    int64
+	mtime   int64
+	matcher *ignoreMatcher
+}
+
+// loadIgnoreCached returns a cached ignoreMatcher for root when .gitignore's
+// existence, size, and mtime match the previous snapshot.
+func loadIgnoreCached(root string, prev *cachedIgnore) *cachedIgnore {
+	giPath := filepath.Join(root, ".gitignore")
+	fi, err := os.Stat(giPath)
+	exists := err == nil
+	var size, mtime int64
+	if exists {
+		size = fi.Size()
+		mtime = fi.ModTime().UnixNano()
+	}
+	if prev != nil && prev.root == root && prev.exists == exists && prev.size == size && prev.mtime == mtime {
+		return prev
+	}
+	return &cachedIgnore{
+		root:    root,
+		exists:  exists,
+		size:    size,
+		mtime:   mtime,
+		matcher: loadIgnore(root),
+	}
 }

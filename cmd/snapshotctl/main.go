@@ -180,13 +180,35 @@ func cmdStreams(s *snapshot.Store) error {
 		return err
 	}
 	for _, e := range ents {
-		if e.IsDir() {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".tmp-") {
 			continue
 		}
+		name := decodeStreamName(e.Name())
 		b, _ := os.ReadFile(filepath.Join(dir, e.Name()))
-		fmt.Printf("%-20s %s\n", e.Name(), strings.TrimSpace(string(b)))
+		fmt.Printf("%-20s %s\n", name, strings.TrimSpace(string(b)))
 	}
 	return nil
+}
+
+// decodeStreamName reverses percent-encoding used for ref filenames.
+func decodeStreamName(file string) string {
+	const hexUpper = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(file); i++ {
+		if file[i] != '%' || i+2 >= len(file) {
+			b.WriteByte(file[i])
+			continue
+		}
+		hi := strings.IndexByte(hexUpper, file[i+1])
+		lo := strings.IndexByte(hexUpper, file[i+2])
+		if hi < 0 || lo < 0 {
+			b.WriteByte(file[i])
+			continue
+		}
+		b.WriteByte(byte(hi<<4 | lo))
+		i += 2
+	}
+	return b.String()
 }
 
 func cmdLog(ctx context.Context, s *snapshot.Store, stream string, a []string) error {
@@ -372,6 +394,9 @@ func cmdPrune(ctx context.Context, s *snapshot.Store, a []string) error {
 // resolve accepts a full id, a unique hex prefix, or "HEAD"/"HEAD~N" of the
 // default stream.
 func resolve(ctx context.Context, s *snapshot.Store, stream, ref string) (string, error) {
+	if len(ref) == 40 {
+		return ref, nil
+	}
 	es, err := s.Log(ctx, stream, 0)
 	if err != nil {
 		return "", err
@@ -383,13 +408,10 @@ func resolve(ctx context.Context, s *snapshot.Store, stream, ref string) (string
 				return "", fmt.Errorf("bad ref %q", ref)
 			}
 		}
-		if n >= len(es) {
+		if n < 0 || n >= len(es) {
 			return "", fmt.Errorf("%s: only %d snapshots in stream %s", ref, len(es), stream)
 		}
 		return es[n].Commit, nil
-	}
-	if len(ref) == 40 {
-		return ref, nil
 	}
 	var match []string
 	for _, e := range es {
@@ -487,7 +509,7 @@ func demo(ctx context.Context) error {
 	_ = runGit(store, []string{"cat-file", "-p", r2.Commit})
 
 	step("8. 'agent broke util.go' -> restore just that file from the first snapshot")
-	if err := s.RestorePath(ctx, r1.Commit, "pkg/util.go", work, snapshot.RestoreOpts{}); err != nil {
+	if err := s.RestorePath(ctx, r1.Commit, "pkg/util.go", work, snapshot.RestoreOpts{Force: true}); err != nil {
 		return err
 	}
 	b, _ := os.ReadFile(filepath.Join(work, "pkg", "util.go"))

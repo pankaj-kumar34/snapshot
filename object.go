@@ -50,6 +50,15 @@ func (s *Store) writeObject(kind objectKind, data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return s.writeObjectWithHash(kind, data, hash)
+}
+
+// writeObjectWithHash stores data as a loose Git object using a precomputed
+// hash, avoiding a second SHA-1 pass on the caller's hot path.
+func (s *Store) writeObjectWithHash(kind objectKind, data []byte, hash string) (string, error) {
+	if len(hash) < 2 {
+		return "", fmt.Errorf("snapshot: invalid object hash %q", hash)
+	}
 	if s.objectExists(hash) {
 		return hash, nil // dedup: already in store or an alternate
 	}
@@ -65,11 +74,8 @@ func (s *Store) writeObject(kind objectKind, data []byte) (string, error) {
 	defer os.Remove(tmpName)
 	// Store the full git-framed object: "<kind> <size>\0" + payload.
 	// This keeps .snapshot directly readable by git plumbing (cat-file).
-	framed := make([]byte, 0, len(data)+gitHeaderMaxLen)
-	framed = append(framed, fmt.Sprintf("%s %d", kind, len(data))...)
-	framed = append(framed, 0)
-	framed = append(framed, data...)
-	if err := compressTo(tmp, framed, s.dur); err != nil {
+	header := fmt.Appendf(nil, "%s %d\x00", kind, len(data))
+	if err := compressFramedTo(tmp, header, data, s.dur); err != nil {
 		tmp.Close()
 		return "", err
 	}
@@ -117,6 +123,9 @@ func (s *Store) readFramed(hash string) ([]byte, error) {
 // readRawObject finds an object: loose first, then packfiles, then alternates.
 // Loose/alternate data is zlib-compressed; packed data arrives inflated.
 func (s *Store) readRawObject(hash string) ([]byte, error) {
+	if len(hash) < 2 {
+		return nil, os.ErrNotExist
+	}
 	if data, err := os.ReadFile(objectPath(s.dir, hash)); err == nil {
 		return data, nil
 	}
@@ -127,6 +136,9 @@ func (s *Store) readRawObject(hash string) ([]byte, error) {
 		if altData, aerr := os.ReadFile(altObjectPath(alt, hash)); aerr == nil {
 			return altData, nil
 		}
+	}
+	if packed, perr := s.readFromAltPack(hash); perr == nil {
+		return packed, nil
 	}
 	return nil, os.ErrNotExist
 }
@@ -153,6 +165,9 @@ func stripObjectHeader(data []byte, hash string) ([]byte, error) {
 // objectExists reports whether an object is present in the store (loose or
 // packed) or any registered alternate.
 func (s *Store) objectExists(hash string) bool {
+	if len(hash) < 2 {
+		return false
+	}
 	if _, err := os.Stat(objectPath(s.dir, hash)); err == nil {
 		return true
 	}
@@ -164,7 +179,7 @@ func (s *Store) objectExists(hash string) bool {
 			return true
 		}
 	}
-	return false
+	return s.inAltPack(hash)
 }
 
 // readFromPack looks up hash in all known packfiles.
@@ -193,6 +208,49 @@ func (s *Store) inPack(hash string) bool {
 		}
 	}
 	return false
+}
+
+// readFromAltPack looks up hash in packfiles under configured altDirs.
+func (s *Store) readFromAltPack(hash string) ([]byte, error) {
+	for _, p := range s.altPackReaders() {
+		if payload, err := p.readObject(hash); err == nil {
+			return payload, nil
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
+// inAltPack reports whether hash is present in any alternate packfile.
+func (s *Store) inAltPack(hash string) bool {
+	for _, p := range s.altPackReaders() {
+		if _, ok := p.offsets[hash]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// altPackReaders lazily discovers packfiles inside each configured alternate dir.
+func (s *Store) altPackReaders() []*packReader {
+	if len(s.altDirs) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.altPacks != nil {
+		return s.altPacks
+	}
+	var all []*packReader
+	for _, alt := range s.altDirs {
+		if packs, err := loadPackReadersInDir(filepath.Join(alt, "pack")); err == nil {
+			all = append(all, packs...)
+		}
+	}
+	if all == nil {
+		all = []*packReader{} // mark as scanned
+	}
+	s.altPacks = all
+	return s.altPacks
 }
 
 // packReaders lazily discovers packfiles, refreshing after Pack runs.
@@ -233,6 +291,22 @@ func compressTo(f *os.File, data []byte, dur Durability) error {
 	return zw.Close()
 }
 
+func compressFramedTo(f *os.File, header, data []byte, dur Durability) error {
+	zw, err := newZlibWriter(f, dur)
+	if err != nil {
+		return err
+	}
+	if _, err := zw.Write(header); err != nil {
+		zw.Close()
+		return err
+	}
+	if _, err := zw.Write(data); err != nil {
+		zw.Close()
+		return err
+	}
+	return zw.Close()
+}
+
 func decompress(data []byte) ([]byte, error) {
 	return newZlibReader(data)
 }
@@ -253,6 +327,9 @@ type streamWriter struct {
 	// equals treesHead; lets unchanged subtrees be reused.
 	trees     map[string]string
 	treesHead string
+
+	// Cached compiled .gitignore matcher for the stream root (guarded by mu).
+	ign *cachedIgnore
 }
 
 // syncDir fsyncs a directory so renames/creates within it are durable.

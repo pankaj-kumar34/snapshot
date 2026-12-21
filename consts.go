@@ -14,8 +14,6 @@ const (
 	// hexNibbleShift/Mask extract the low/high nibble of a byte for hex encoding.
 	hexNibbleShift = 4
 	hexNibbleMask  = 0xf
-	// gitHeaderMaxLen bounds "<kind> <size>\0" framing for object writes.
-	gitHeaderMaxLen = 32
 
 	// modeFile / modeExecutable are git tree modes for regular files.
 	modeFile       = "100644"

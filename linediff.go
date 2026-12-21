@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -29,14 +30,11 @@ func (s *Store) DiffLines(ctx context.Context, a, b string, limit int) ([]LineDi
 	if err := s.checkOpen(); err != nil {
 		return nil, err
 	}
-	pathDiffs, err := s.Diff(ctx, a, b)
-	if err != nil {
-		return nil, err
-	}
 	trees, err := s.loadDiffTrees(a, b)
 	if err != nil {
 		return nil, err
 	}
+	pathDiffs := diffMaps(trees.a, trees.b)
 	out := make([]LineDiff, 0, len(pathDiffs))
 	emitted := 0
 	for _, pd := range pathDiffs {
@@ -51,6 +49,26 @@ func (s *Store) DiffLines(ctx context.Context, a, b string, limit int) ([]LineDi
 		emitted += len(ld.Lines)
 	}
 	return out, nil
+}
+
+// diffMaps computes sorted path-level diffs between two tree entry maps.
+func diffMaps(a, b map[string]Entry) []DiffEntry {
+	var out []DiffEntry
+	for path, e := range b {
+		o, ok := a[path]
+		if !ok {
+			out = append(out, DiffEntry{Path: path, State: "A"})
+		} else if o.Hash != e.Hash || o.Mode != e.Mode {
+			out = append(out, DiffEntry{Path: path, State: "M"})
+		}
+	}
+	for path := range a {
+		if _, ok := b[path]; !ok {
+			out = append(out, DiffEntry{Path: path, State: "D"})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
 }
 
 // diffTrees maps path -> entry for both sides of a diff.
@@ -68,16 +86,23 @@ func (s *Store) loadDiffTrees(a, b string) (*diffTrees, error) {
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: resolve %s: %w", b, err)
 	}
-	t := &diffTrees{a: map[string]Entry{}, b: map[string]Entry{}}
-	if ea, err := s.readTreeRecursive(ma.Tree); err == nil {
-		for _, e := range ea {
-			t.a[e.Path] = e
-		}
+	ea, err := s.readTreeRecursive(ma.Tree)
+	if err != nil {
+		return nil, err
 	}
-	if eb, err := s.readTreeRecursive(mb.Tree); err == nil {
-		for _, e := range eb {
-			t.b[e.Path] = e
-		}
+	eb, err := s.readTreeRecursive(mb.Tree)
+	if err != nil {
+		return nil, err
+	}
+	t := &diffTrees{
+		a: make(map[string]Entry, len(ea)),
+		b: make(map[string]Entry, len(eb)),
+	}
+	for _, e := range ea {
+		t.a[e.Path] = e
+	}
+	for _, e := range eb {
+		t.b[e.Path] = e
 	}
 	return t, nil
 }
@@ -87,22 +112,21 @@ func (s *Store) loadDiffTrees(a, b string) (*diffTrees, error) {
 func (s *Store) buildLineDiff(t *diffTrees, pd DiffEntry, maxLines int) LineDiff {
 	ld := LineDiff{Path: pd.Path, State: pd.State}
 	ea, eb := t.a[pd.Path], t.b[pd.Path]
-	oldLines := s.entryLines(&ea)
-	newLines := s.entryLines(&eb)
-	if isBinary(oldLines) || isBinary(newLines) {
+	oldBlob := s.entryBlob(&ea)
+	newBlob := s.entryBlob(&eb)
+	if isBinaryBytes(oldBlob) || isBinaryBytes(newBlob) {
 		ld.Lines = []LineChange{{Kind: ' ', Text: "Binary file differs"}}
 		return ld
 	}
-	ld.Lines = diffLinesLCS(oldLines, newLines)
+	ld.Lines = diffLinesLCS(splitLines(oldBlob), splitLines(newBlob))
 	if maxLines > 0 && len(ld.Lines) > maxLines {
 		ld.Lines = ld.Lines[:maxLines]
 	}
 	return ld
 }
 
-// entryLines decompresses one entry's blob into lines; unreadable blobs
-// yield no lines.
-func (s *Store) entryLines(e *Entry) []string {
+// entryBlob reads one entry's raw blob bytes; unreadable blobs yield nil.
+func (s *Store) entryBlob(e *Entry) []byte {
 	if e.Hash == "" {
 		return nil
 	}
@@ -110,7 +134,7 @@ func (s *Store) entryLines(e *Entry) []string {
 	if err != nil {
 		return nil
 	}
-	return splitLines(blob)
+	return blob
 }
 
 func splitLines(data []byte) []string {
@@ -121,31 +145,59 @@ func splitLines(data []byte) []string {
 	return lines
 }
 
-func isBinary(lines []string) bool {
-	for _, l := range lines {
-		if strings.IndexByte(l, 0) >= 0 {
-			return true
-		}
+const binaryProbeBytes = 8192
+
+func isBinaryBytes(data []byte) bool {
+	if len(data) > binaryProbeBytes {
+		data = data[:binaryProbeBytes]
 	}
-	return false
+	return bytesIndexByte(data, 0) >= 0
 }
 
 // diffLinesLCS computes a line diff using LCS-based matching (Myers-lite:
-// dynamic programming LCS is fine for harness-scale files).
+// dynamic programming LCS is fine for harness-scale files). Common prefix and
+// suffix lines are trimmed first to keep the DP table small.
 func diffLinesLCS(oldLines, newLines []string) []LineChange {
-	n, m := len(oldLines), len(newLines)
-	// guard: cap the DP table (files > ~5k lines fall back to whole-file replace)
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	oldEnd, newEnd := len(oldLines), len(newLines)
+	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+
+	midOld := oldLines[prefix:oldEnd]
+	midNew := newLines[prefix:newEnd]
+	n, m := len(midOld), len(midNew)
+
+	out := make([]LineChange, 0, len(oldLines)+len(newLines)-prefix-(len(oldLines)-oldEnd))
+	for i := 0; i < prefix; i++ {
+		out = append(out, LineChange{Kind: ' ', Text: oldLines[i]})
+	}
+
+	// guard: cap the DP table (files > ~5k differing lines fall back to replace)
 	if n*m > maxLCSTable {
-		out := make([]LineChange, 0, n+m)
-		for _, l := range oldLines {
+		for _, l := range midOld {
 			out = append(out, LineChange{Kind: '-', Text: l})
 		}
-		for _, l := range newLines {
+		for _, l := range midNew {
 			out = append(out, LineChange{Kind: '+', Text: l})
 		}
-		return out
+	} else if n > 0 || m > 0 {
+		out = append(out, lcsChanges(midOld, midNew)...)
 	}
-	// LCS length table
+
+	for i := oldEnd; i < len(oldLines); i++ {
+		out = append(out, LineChange{Kind: ' ', Text: oldLines[i]})
+	}
+	return out
+}
+
+// lcsChanges builds the edit script for two line slices using an LCS DP table.
+func lcsChanges(oldLines, newLines []string) []LineChange {
+	n, m := len(oldLines), len(newLines)
 	dp := make([][]int, n+1)
 	for i := range dp {
 		dp[i] = make([]int, m+1)
@@ -161,7 +213,6 @@ func diffLinesLCS(oldLines, newLines []string) []LineChange {
 			}
 		}
 	}
-	// walk
 	var out []LineChange
 	i, j := 0, 0
 	for i < n && j < m {

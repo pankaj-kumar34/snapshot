@@ -56,9 +56,6 @@ func (s *Store) GC(ctx context.Context, opts GCOptions) (*GCResult, error) {
 	if len(streams) == 0 {
 		return &GCResult{}, nil
 	}
-	if err := s.collectGCChains(ctx, streams); err != nil {
-		return nil, err
-	}
 
 	// Retention on linear chains: any ancestor of the head is permanent
 	// without ancestry rewriting, which this GC refuses to do (see Prune
@@ -74,72 +71,30 @@ func (s *Store) GC(ctx context.Context, opts GCOptions) (*GCResult, error) {
 	return &GCResult{DryRun: opts.DryRun, ObjectsDeleted: swp.Deleted, BytesReclaimed: swp.Bytes}, nil
 }
 
-// gcChainNode tracks one commit in a stream's walk.
-type gcChainNode struct {
-	meta *CommitMeta
-}
-
-// collectGCChains walks each stream's history so interrupted chains are
-// validated before sweeping.
-func (s *Store) collectGCChains(ctx context.Context, streams []string) error {
-	live := map[string]bool{}
+// markReachable marks every object reachable from stream heads.
+func (s *Store) markReachable(ctx context.Context, streams []string) (map[string]bool, error) {
+	reachable := map[string]bool{}
 	for _, stream := range streams {
 		hash, err := readRef(s.dir, stream)
 		if err != nil {
 			continue
 		}
-		for hash != "" {
+		for hash != "" && !reachable[hash] {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return nil, ctx.Err()
 			}
-			if live[hash] {
-				break
-			}
+			reachable[hash] = true
 			m, err := s.readCommitMetaStore(hash)
 			if err != nil {
 				if os.IsNotExist(err) {
 					break
 				}
-				return err
-			}
-			_ = gcChainNode{meta: m}
-			live[hash] = true
-			hash = m.Parent
-		}
-	}
-	return nil
-}
-
-// markReachable marks every object reachable from stream heads.
-func (s *Store) markReachable(ctx context.Context, streams []string) (map[string]bool, error) {
-	reachable := map[string]bool{}
-	var markCommit func(hash string) error
-	markCommit = func(hash string) error {
-		if hash == "" || reachable[hash] {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		reachable[hash] = true
-		m, err := s.readCommitMetaStore(hash)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
-		}
-		reachable[m.Tree] = true
-		if err := s.markTreeHierarchy(m.Tree, reachable); err != nil {
-			return err
-		}
-		return markCommit(m.Parent)
-	}
-	for _, stream := range streams {
-		if hash, err := readRef(s.dir, stream); err == nil {
-			if err := markCommit(hash); err != nil {
 				return nil, err
 			}
+			if err := s.markTreeHierarchy(m.Tree, reachable); err != nil {
+				return nil, err
+			}
+			hash = m.Parent
 		}
 	}
 	return reachable, nil
@@ -150,6 +105,9 @@ func (s *Store) markReachable(ctx context.Context, streams []string) (map[string
 // tree objects live inside the parent tree payload and are otherwise
 // invisible to the marker, so a sweep deletes them and corrupts history.
 func (s *Store) markTreeHierarchy(treeHash string, reachable map[string]bool) error {
+	if reachable[treeHash] {
+		return nil
+	}
 	reachable[treeHash] = true
 	data, err := s.readObject(treeHash)
 	if err != nil {
@@ -164,15 +122,12 @@ func (s *Store) markTreeHierarchy(treeHash string, reachable map[string]bool) er
 			return nil
 		}
 		nul := bytesIndexByte(data[sp+1:], 0)
-		if nul < 0 {
+		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
 			return nil
 		}
 		mode := string(data[:sp])
-		raw := data[sp+2+nul : sp+2+nul+20]
-		if len(data) < sp+2+nul+20 {
-			return nil
-		}
-		data = data[sp+2+nul+20:]
+		raw := data[sp+2+nul : sp+2+nul+sha1RawLen]
+		data = data[sp+2+nul+sha1RawLen:]
 		if mode == "40000" {
 			if err := s.markTreeHierarchy(encodeHex(raw), reachable); err != nil {
 				return err
@@ -276,6 +231,8 @@ func (s *Store) Verify(ctx context.Context) (int, error) {
 	if err := s.checkOpen(); err != nil {
 		return 0, err
 	}
+	s.maint.RLock()
+	defer s.maint.RUnlock()
 	streams, err := listStreams(s.dir)
 	if err != nil {
 		return 0, err

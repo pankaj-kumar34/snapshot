@@ -129,7 +129,7 @@ func TestSubtreeReuseMatchesFullRebuild(t *testing.T) {
 		if err := s.captureAll(t, work, entries); err != nil {
 			t.Fatal(err)
 		}
-		want, err := s.writeTreeReusing(entries, nil, nil)
+		want, err := s.writeTreeSorted(entries, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

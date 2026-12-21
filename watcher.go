@@ -96,10 +96,10 @@ type watchState struct {
 	ign      *ignoreMatcher
 }
 
-// addRecursive registers all non-ignored directories under root with the
-// watcher.
-func addRecursive(w *fsnotify.Watcher, _ string, ign *ignoreMatcher, sub string) error {
-	return walkDirs(sub, ign, func(dir string) error {
+// addRecursive registers all non-ignored directories under sub with the
+// watcher, evaluating ignore rules relative to root.
+func addRecursive(w *fsnotify.Watcher, root string, ign *ignoreMatcher, sub string) error {
+	return walkDirsFrom(root, sub, ign, func(dir string) error {
 		return w.Add(dir)
 	})
 }
@@ -108,14 +108,13 @@ func addRecursive(w *fsnotify.Watcher, _ string, ign *ignoreMatcher, sub string)
 func (s *Store) handleEvent(
 	ev fsnotify.Event, stream, root string, w *fsnotify.Watcher, st *watchState, opts WatchOpts,
 ) {
-	if ev.Op&fsnotify.Create != 0 {
-		if filepath.Base(ev.Name) == ".gitignore" {
-			st.ign = loadIgnore(root) // only re-parse when an ignore file appears
-		}
-		if isDir(ev.Name) {
-			if err := addRecursive(w, root, st.ign, ev.Name); err != nil {
-				s.emit(Event{Kind: EventWatcherError, Stream: stream, Err: err})
-			}
+	if filepath.Base(ev.Name) == ".gitignore" &&
+		ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename|fsnotify.Remove) != 0 {
+		st.ign = loadIgnore(root)
+	}
+	if ev.Op&fsnotify.Create != 0 && isDir(ev.Name) {
+		if err := addRecursive(w, root, st.ign, ev.Name); err != nil {
+			s.emit(Event{Kind: EventWatcherError, Stream: stream, Err: err})
 		}
 	}
 	if ev.Name != "" && st.ign.Match(relSlash(root, ev.Name), isDir(ev.Name)) {
@@ -129,18 +128,52 @@ func (s *Store) handleEvent(
 		default:
 		}
 	}
-	// enforce min interval: if last snapshot too recent, delay
+	// enforce min interval without ever shortening the debounce window
 	d := opts.Debounce
 	if since := time.Since(st.lastSnap); !st.first && since < opts.MinInterval {
-		d = opts.MinInterval - since
+		d = max(d, opts.MinInterval-since)
 	}
 	st.timer.Reset(d)
 }
 
 // watchLoop runs the select loop until ctx is canceled or the watcher dies.
+// Snapshots run in a single background goroutine so w.Events stays drained
+// under heavy write bursts.
 func (s *Store) watchLoop(
 	ctx context.Context, stream, root string, opts WatchOpts, w *fsnotify.Watcher, st *watchState,
 ) error {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	snapDone := make(chan struct{}, 1)
+	snapRunning := false
+	snapPending := false
+
+	startSnap := func() {
+		snapRunning = true
+		snapPending = false
+		wg.Go(func() {
+			defer func() {
+				st.mu.Lock()
+				st.lastSnap = time.Now()
+				st.first = false
+				st.mu.Unlock()
+				select {
+				case snapDone <- struct{}{}:
+				default:
+				}
+			}()
+			res, err := s.Snapshot(ctx, stream, root)
+			if err != nil {
+				s.emit(Event{Kind: EventSnapshotFailed, Stream: stream, Err: err})
+				return
+			}
+			if res.Commit == "" {
+				return
+			}
+			s.emit(Event{Kind: EventSnapshotCommitted, Stream: stream, Commit: res.Commit, Duration: res.Duration})
+		})
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -162,19 +195,16 @@ func (s *Store) watchLoop(
 				st.mu.Unlock()
 			}
 		case <-st.timer.C:
-			res, err := s.Snapshot(ctx, stream, root)
-			st.mu.Lock()
-			st.lastSnap = time.Now()
-			st.first = false
-			st.mu.Unlock()
-			if err != nil {
-				s.emit(Event{Kind: EventSnapshotFailed, Stream: stream, Err: err})
+			if snapRunning {
+				snapPending = true
 				continue
 			}
-			if res.Commit == "" {
-				continue
+			startSnap()
+		case <-snapDone:
+			snapRunning = false
+			if snapPending {
+				startSnap()
 			}
-			s.emit(Event{Kind: EventSnapshotCommitted, Stream: stream, Commit: res.Commit, Duration: res.Duration})
 		}
 	}
 }

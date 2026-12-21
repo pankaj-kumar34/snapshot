@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 )
 
-// walkDirs walks root and calls fn for every non-ignored directory.
+// walkDirsFrom walks sub while evaluating ignore rules relative to root.
 // Unreadable/unresolvable entries are skipped (best-effort traversal).
-func walkDirs(root string, ign *ignoreMatcher, fn func(dir string) error) error {
-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+func walkDirsFrom(root, sub string, ign *ignoreMatcher, fn func(dir string) error) error {
+	return filepath.WalkDir(sub, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			//nolint:nilerr // skip unreadable entries; watching is best-effort
 			return nil

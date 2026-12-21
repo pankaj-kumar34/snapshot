@@ -43,6 +43,11 @@ func (s *Sink) Dir() string { return s.dir }
 // replicated. Idempotent: repeated calls copy nothing new. Objects already
 // present at the destination (same hash) are skipped.
 func (s *Sink) Replicate(ctx context.Context, store *Store) error {
+	if err := store.checkOpen(); err != nil {
+		return err
+	}
+	store.maint.RLock()
+	defer store.maint.RUnlock()
 	streams, err := listStreams(store.dir)
 	if err != nil {
 		return err
@@ -91,14 +96,12 @@ func (s *Sink) replicateStream(ctx context.Context, store *Store, stream, head s
 		}
 		hash = m.Parent
 	}
+	visited := map[string]bool{}
 	for _, c := range slices.Backward(chain) { // oldest first so parents land first
 		if err := s.copyObject(store, c.Hash); err != nil {
 			return err
 		}
-		if err := s.copyObject(store, c.Tree); err != nil {
-			return err
-		}
-		if err := s.copyTree(store, c.Tree); err != nil {
+		if err := s.copyTree(store, c.Tree, visited); err != nil {
 			return fmt.Errorf("snapshot: replicate %s: %w", c.Hash, err)
 		}
 	}
@@ -108,7 +111,11 @@ func (s *Sink) replicateStream(ctx context.Context, store *Store, stream, head s
 // copyTree copies a tree object and everything beneath it (sub-trees and
 // blobs). Any unreadable object is an error: the stream must not be marked
 // replicated with a hole in it.
-func (s *Sink) copyTree(store *Store, treeHash string) error {
+func (s *Sink) copyTree(store *Store, treeHash string, visited map[string]bool) error {
+	if visited[treeHash] {
+		return nil
+	}
+	visited[treeHash] = true
 	if err := s.copyObject(store, treeHash); err != nil {
 		return err
 	}
@@ -129,7 +136,7 @@ func (s *Sink) copyTree(store *Store, treeHash string) error {
 		child := encodeHex(data[sp+2+nul : sp+2+nul+sha1RawLen])
 		data = data[sp+2+nul+sha1RawLen:]
 		if mode == "40000" {
-			if err := s.copyTree(store, child); err != nil {
+			if err := s.copyTree(store, child, visited); err != nil {
 				return err
 			}
 		} else if err := s.copyObject(store, child); err != nil {

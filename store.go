@@ -12,12 +12,12 @@ import (
 type Durability int
 
 const (
+	// DurabilityCheckpoint fsyncs the commit and ref writes; blob and tree
+	// writes rely on rename atomicity. Default (zero value).
+	DurabilityCheckpoint Durability = iota
 	// DurabilityAlways fsyncs every object, tree, commit, and ref write.
 	// Slowest, survives any crash point.
-	DurabilityAlways Durability = iota
-	// DurabilityCheckpoint fsyncs the commit and ref writes; blob and tree
-	// writes rely on rename atomicity. Default.
-	DurabilityCheckpoint
+	DurabilityAlways
 	// DurabilityFast relies on rename atomicity only.
 	DurabilityFast
 )
@@ -25,13 +25,14 @@ const (
 // Store is a snapshot repository rooted at a .snapshot directory.
 // A Store is safe for concurrent use across different streams.
 type Store struct {
-	dir     string // absolute path to the .snapshot directory
-	dur     Durability
-	maxFile int64         // per-file capture limit; 0 disables
-	altDirs []string      // alternate object dirs (e.g. .git/objects) to read from
-	packs   []*packReader // lazily loaded packfile readers
-	lock    *flock
-	mu      sync.Mutex // guards per-stream writers map
+	dir      string // absolute path to the .snapshot directory
+	dur      Durability
+	maxFile  int64         // per-file capture limit; 0 disables
+	altDirs  []string      // alternate object dirs (e.g. .git/objects) to read from
+	packs    []*packReader // lazily loaded packfile readers
+	altPacks []*packReader // lazily loaded packfile readers for altDirs
+	lock     *flock
+	mu       sync.Mutex // guards per-stream writers map
 	// maint orders destructive maintenance (GC, Prune) against snapshots:
 	// Snapshot holds it shared, GC/Prune exclusively, so a sweep can never
 	// delete blobs written by a snapshot that has not published its ref yet.
@@ -99,6 +100,18 @@ func (s *Store) Close() error {
 		_ = w.drained
 		w.drained = true
 		w.mu.Unlock()
+	}
+	s.mu.Lock()
+	packs := s.packs
+	altPacks := s.altPacks
+	s.packs = nil
+	s.altPacks = nil
+	s.mu.Unlock()
+	for _, p := range packs {
+		p.close()
+	}
+	for _, p := range altPacks {
+		p.close()
 	}
 	return s.lock.release()
 }

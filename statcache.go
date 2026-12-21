@@ -1,11 +1,21 @@
 package snapshot
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+)
+
+const (
+	statCacheMagic   = "SC1\x00"
+	statCacheModeReg = 0
+	statCacheModeExe = 1
+	statCacheModeSym = 2
+	statCacheModeRaw = 3
 )
 
 // statCache is the per-stream incremental index: for each file, the last
@@ -35,8 +45,13 @@ func loadStatCache(dir, stream string) *statCache {
 	c := &statCache{entries: map[string]Entry{}, valid: true}
 	data, err := os.ReadFile(cachePath(dir, stream))
 	if err != nil {
-		if !os.IsNotExist(err) {
+		c.valid = false
+		return c
+	}
+	if bytes.HasPrefix(data, []byte(statCacheMagic)) {
+		if !decodeBinaryStatCache(data, c) {
 			c.valid = false
+			c.entries = map[string]Entry{}
 		}
 		return c
 	}
@@ -54,6 +69,90 @@ func loadStatCache(dir, stream string) *statCache {
 		c.entries[e.Path] = e
 	}
 	return c
+}
+
+func decodeBinaryStatCache(data []byte, c *statCache) bool {
+	if len(data) < len(statCacheMagic)+4 {
+		return false
+	}
+	pos := len(statCacheMagic)
+	count := binary.BigEndian.Uint32(data[pos : pos+4])
+	pos += 4
+	entries := make(map[string]Entry, count)
+	for range count {
+		e, next, ok := decodeStatEntry(data, pos)
+		if !ok {
+			return false
+		}
+		entries[e.Path] = e
+		pos = next
+	}
+	c.entries = entries
+	return true
+}
+
+func decodeStatEntry(data []byte, pos int) (Entry, int, bool) {
+	if pos+2 > len(data) {
+		return Entry{}, 0, false
+	}
+	pathLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+	pos += 2
+	if pos+pathLen+1 > len(data) {
+		return Entry{}, 0, false
+	}
+	path := string(data[pos : pos+pathLen])
+	pos += pathLen
+	modeCode := data[pos]
+	pos++
+	var mode string
+	switch modeCode {
+	case statCacheModeReg:
+		mode = modeFile
+	case statCacheModeExe:
+		mode = modeExecutable
+	case statCacheModeSym:
+		mode = modeSymlink
+	case statCacheModeRaw:
+		if pos+1 > len(data) {
+			return Entry{}, 0, false
+		}
+		ml := int(data[pos])
+		pos++
+		if pos+ml > len(data) {
+			return Entry{}, 0, false
+		}
+		mode = string(data[pos : pos+ml])
+		pos += ml
+	default:
+		return Entry{}, 0, false
+	}
+	if pos+1 > len(data) {
+		return Entry{}, 0, false
+	}
+	hasHash := data[pos]
+	pos++
+	var hash string
+	if hasHash == 1 {
+		if pos+sha1RawLen > len(data) {
+			return Entry{}, 0, false
+		}
+		hash = encodeHex(data[pos : pos+sha1RawLen])
+		pos += sha1RawLen
+	}
+	const statFieldBytes = 32 // Size + MTime + CTime + Ino
+	if pos+statFieldBytes > len(data) {
+		return Entry{}, 0, false
+	}
+	e := Entry{
+		Path:  path,
+		Mode:  mode,
+		Hash:  hash,
+		Size:  int64(binary.BigEndian.Uint64(data[pos : pos+8])),     //nolint:gosec // exact round-trip
+		MTime: int64(binary.BigEndian.Uint64(data[pos+8 : pos+16])),  //nolint:gosec // exact round-trip
+		CTime: int64(binary.BigEndian.Uint64(data[pos+16 : pos+24])), //nolint:gosec // exact round-trip
+		Ino:   binary.BigEndian.Uint64(data[pos+24 : pos+32]),
+	}
+	return e, pos + statFieldBytes, true
 }
 
 func (c *statCache) resetWith(entries []Entry) {
@@ -104,20 +203,62 @@ func (c *statCache) saveIfDirty(dir, stream string) error {
 	if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
 		return err
 	}
-	var buf strings.Builder
-	for _, e := range c.entries {
-		b, err := json.Marshal(e)
-		if err != nil {
-			return err
-		}
-		buf.Write(b)
-		buf.WriteByte('\n')
-	}
-	if err := atomicWriteString(path, buf.String()); err != nil {
+	buf := encodeBinaryStatCache(c.entries)
+	if err := atomicWriteBytes(path, buf); err != nil {
 		return err
 	}
 	c.dirty = false
 	return nil
+}
+
+func encodeBinaryStatCache(entries map[string]Entry) []byte {
+	var buf []byte
+	buf = append(buf, statCacheMagic...)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(entries))) //nolint:gosec // repo entry count fits uint32
+	for _, e := range entries {
+		buf = binary.BigEndian.AppendUint16(buf, uint16(len(e.Path))) //nolint:gosec // path length bounded by OS
+		buf = append(buf, e.Path...)
+		switch e.Mode {
+		case modeFile:
+			buf = append(buf, statCacheModeReg)
+		case modeExecutable:
+			buf = append(buf, statCacheModeExe)
+		case modeSymlink:
+			buf = append(buf, statCacheModeSym)
+		default:
+			buf = append(buf, statCacheModeRaw, byte(len(e.Mode))) //nolint:gosec // git mode strings are <= 6 bytes
+			buf = append(buf, e.Mode...)
+		}
+		if raw, err := decodeHex(e.Hash); err == nil {
+			buf = append(buf, 1)
+			buf = append(buf, raw...)
+		} else {
+			buf = append(buf, 0)
+		}
+		buf = binary.BigEndian.AppendUint64(buf, uint64(e.Size))  //nolint:gosec // bit-exact round-trip of Entry.Size
+		buf = binary.BigEndian.AppendUint64(buf, uint64(e.MTime)) //nolint:gosec // bit-exact round-trip of Entry.MTime
+		buf = binary.BigEndian.AppendUint64(buf, uint64(e.CTime)) //nolint:gosec // bit-exact round-trip of Entry.CTime
+		buf = binary.BigEndian.AppendUint64(buf, e.Ino)
+	}
+	return buf
+}
+
+// atomicWriteBytes writes content via temp file + rename.
+func atomicWriteBytes(path string, content []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // atomicWriteString writes content via temp file + rename.
@@ -160,8 +301,11 @@ func advanceStamp(dir, stream string, prev, now int64, entries map[string]Entry)
 	if now <= prev {
 		return
 	}
-	if !anyRacy(entries, prev) {
+	if prev != 0 && !anyRacy(entries, prev) {
 		return // every entry is already older than prev; the stamp is moot
+	}
+	if prev == 0 && len(entries) == 0 {
+		return
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "cache"), dirPerm); err != nil {
 		return

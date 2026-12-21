@@ -57,6 +57,8 @@ func (s *Store) Pack(ctx context.Context) (*PackResult, error) {
 	if err := s.checkOpen(); err != nil {
 		return nil, err
 	}
+	s.maint.Lock()
+	defer s.maint.Unlock()
 	loose, err := s.listLooseObjects(ctx)
 	if err != nil {
 		return nil, err
@@ -117,11 +119,13 @@ func (s *Store) listLooseObjects(ctx context.Context) ([]string, error) {
 // that were actually packed.
 func (s *Store) writePack(hashes []string) (*PackResult, []string, error) {
 	var objs []packedObj
-	var body bytes.Buffer
+	var buf bytes.Buffer
 	const headerLen = 12
+	var header [headerLen]byte
+	buf.Write(header[:]) // placeholder; filled in after packing
 
 	for _, hash := range hashes {
-		if body.Len() >= packMaxBytes {
+		if buf.Len()-headerLen >= packMaxBytes {
 			break
 		}
 		data, err := os.ReadFile(objectPath(s.dir, hash))
@@ -132,8 +136,8 @@ func (s *Store) writePack(hashes []string) (*PackResult, []string, error) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("snapshot: pack parse %s: %w", hash, err)
 		}
-		offset := uint64(headerLen + body.Len()) //nolint:gosec // bounded by packMaxBytes
-		if err := writePackedObject(&body, kind, payload); err != nil {
+		offset := uint64(buf.Len()) //nolint:gosec // bounded by packMaxBytes
+		if err := writePackedObject(&buf, kind, payload); err != nil {
 			return nil, nil, err
 		}
 		objs = append(objs, packedObj{hash: hash, kind: kind, offset: offset})
@@ -141,13 +145,10 @@ func (s *Store) writePack(hashes []string) (*PackResult, []string, error) {
 	packed := hashes[:len(objs)]
 
 	// header: "PACK" + version 2 + count
-	var buf bytes.Buffer
-	var header [headerLen]byte
 	copy(header[0:4], packHeader)
 	binary.BigEndian.PutUint32(header[4:8], 2)
 	binary.BigEndian.PutUint32(header[8:12], uint32(len(objs))) //nolint:gosec // count bounded
-	buf.Write(header[:])
-	buf.Write(body.Bytes())
+	copy(buf.Bytes()[:headerLen], header[:])
 
 	// trailer: SHA-1 of everything above
 	sum := sha1.Sum(buf.Bytes()) //nolint:gosec // git pack trailer is SHA-1 by spec

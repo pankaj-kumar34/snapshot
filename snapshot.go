@@ -64,7 +64,8 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 		return nil, err
 	}
 	stamp := loadStamp(s.dir, stream)
-	newEntries, skipped, err := scanRoot(absRoot, s.maxFileSize(), loadIgnore(absRoot))
+	w.ign = loadIgnoreCached(absRoot, w.ign)
+	newEntries, skipped, err := scanRoot(absRoot, s.maxFileSize(), w.ign.matcher)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +118,6 @@ func (s *Store) commitSnapshot(
 		return nil, err
 	}
 	entries := stripContent(newEntries)
-	sortEntries(entries)
 	parent := ""
 	if head, err := readRef(s.dir, stream); err == nil {
 		parent = head
@@ -125,8 +125,13 @@ func (s *Store) commitSnapshot(
 	known, dirty := map[string]string{}, map[string]struct{}(nil)
 	if w.trees != nil && parent != "" && w.treesHead == parent {
 		known, dirty = w.trees, dirtyDirs(changed)
+		// Evict dirty dirs upfront; any dir that still has entries is
+		// re-inserted by writeTree, while deleted dirs stay evicted.
+		for d := range dirty {
+			delete(known, d)
+		}
 	}
-	treeHash, err := s.writeTreeReusing(entries, known, dirty)
+	treeHash, err := s.writeTreeSorted(entries, known, dirty)
 	if err != nil {
 		w.trees, w.treesHead = nil, ""
 		return nil, wrapCommitErr(err)
@@ -166,7 +171,7 @@ func (s *Store) writeChangedBlobs(newEntries []Entry) error {
 		if e.Content == nil {
 			continue // unchanged, blob already in store
 		}
-		hash, err := s.writeObject(kindBlob, e.Content)
+		hash, err := s.writeObjectWithHash(kindBlob, e.Content, e.Hash)
 		if err != nil {
 			return wrapCommitErr(err)
 		}
@@ -416,7 +421,7 @@ func (s *Store) readEntry(root string, e *Entry) error {
 	}
 	// Persist the blob right away so only the files currently being
 	// processed are held in memory (not the whole batch of changes).
-	stored, err := s.writeObject(kindBlob, data)
+	stored, err := s.writeObjectWithHash(kindBlob, data, hash)
 	if err != nil {
 		return wrapCommitErr(err)
 	}
@@ -441,6 +446,8 @@ func (s *Store) readEntriesParallel(ctx context.Context, root string, jobs []rea
 	if n := runtime.NumCPU(); n < workers {
 		workers = n
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	work := make(chan readJob)
 	errCh := make(chan error, 1)
 	var wg sync.WaitGroup
@@ -453,6 +460,7 @@ func (s *Store) readEntriesParallel(ctx context.Context, root string, jobs []rea
 				if err := s.readEntry(root, j.e); err != nil {
 					select {
 					case errCh <- err:
+						cancel()
 					default:
 					}
 				}

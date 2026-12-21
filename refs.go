@@ -37,7 +37,13 @@ func writeRefDur(dir, stream, hash string, dur Durability) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if dur != DurabilityFast {
+		return syncDir(filepath.Dir(path))
+	}
+	return nil
 }
 
 // readRef loads a stream head commit hash. Returns ErrNotFound if unset.

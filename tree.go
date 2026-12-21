@@ -37,15 +37,10 @@ type treeEntry struct {
 	Hash string
 }
 
-// writeTreeReusing builds nested tree objects from an entry list, writes them
-// into the store and returns the root tree hash, with optional subtree reuse. known maps a
-// directory path ("" for the root, "a/b/" otherwise) to the tree hash it had
-// in the previous snapshot; any directory not in dirty and present in known is
-// reused without serializing or hashing. known is updated in place with the
-// hash of every directory visited so it can seed the next snapshot.
-func (s *Store) writeTreeReusing(entries []Entry, known map[string]string, dirty map[string]struct{}) (string, error) {
-	entries = append([]Entry(nil), entries...)
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+// writeTreeSorted builds nested tree objects from an already path-sorted entry
+// slice without copying or re-sorting it. known maps a directory path ("" for
+// the root, "a/b/" otherwise) to the tree hash it had in the previous snapshot.
+func (s *Store) writeTreeSorted(entries []Entry, known map[string]string, dirty map[string]struct{}) (string, error) {
 	return s.writeTree(0, entries, known, dirty)
 }
 
@@ -193,7 +188,7 @@ func (s *Store) readTree(hash, prefix string, withSize bool) ([]Entry, error) {
 			return nil, fmt.Errorf("snapshot: corrupt tree %s", hash)
 		}
 		nul := indexByte(data[sp+1:], 0)
-		if nul < 0 {
+		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
 			return nil, fmt.Errorf("snapshot: corrupt tree %s", hash)
 		}
 		mode := string(data[:sp])
