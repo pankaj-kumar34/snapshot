@@ -189,20 +189,29 @@ func wrapCommitErr(err error) error {
 }
 
 func bytesChangedOf(changed map[string]struct{}, old, now []Entry) int64 {
-	oldByPath := map[string]Entry{}
-	for _, e := range old {
-		oldByPath[e.Path] = e
-	}
-	nowByPath := map[string]Entry{}
-	for _, e := range now {
-		nowByPath[e.Path] = e
+	if len(changed) == 0 {
+		return 0
 	}
 	var sum int64
-	for p := range changed {
-		if e, ok := nowByPath[p]; ok {
-			sum += e.Size
-		} else if e, ok := oldByPath[p]; ok {
-			sum += e.Size
+	found := make(map[string]struct{}, len(changed))
+	for i := range now {
+		if _, ok := changed[now[i].Path]; ok {
+			sum += now[i].Size
+			found[now[i].Path] = struct{}{}
+			if len(found) == len(changed) {
+				return sum
+			}
+		}
+	}
+	for i := range old {
+		if _, ok := changed[old[i].Path]; ok {
+			if _, seen := found[old[i].Path]; !seen {
+				sum += old[i].Size
+				found[old[i].Path] = struct{}{}
+				if len(found) == len(changed) {
+					return sum
+				}
+			}
 		}
 	}
 	return sum

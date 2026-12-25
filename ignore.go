@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,21 +14,21 @@ import (
 // leading-slash anchoring, '*' and '**' wildcards, negation with '!'.
 type ignoreMatcher struct {
 	patterns []ignorePattern
-	nested   []nestedIgnore
-}
-
-type nestedIgnore struct {
-	prefix  string // slash-separated dir path relative to root
-	matcher *ignoreMatcher
+	nested   map[string]*ignoreMatcher // dir path (no trailing slash) -> scoped matcher
 }
 
 func (m *ignoreMatcher) clone() *ignoreMatcher {
 	if m == nil {
 		return &ignoreMatcher{}
 	}
+	var nested map[string]*ignoreMatcher
+	if len(m.nested) > 0 {
+		nested = make(map[string]*ignoreMatcher, len(m.nested))
+		maps.Copy(nested, m.nested)
+	}
 	return &ignoreMatcher{
 		patterns: m.patterns,
-		nested:   append([]nestedIgnore(nil), m.nested...),
+		nested:   nested,
 	}
 }
 
@@ -40,10 +41,11 @@ func (m *ignoreMatcher) addNested(dirSlash string, lines []string) {
 	if len(sub.patterns) == 0 {
 		return
 	}
-	m.nested = append(m.nested, nestedIgnore{
-		prefix:  strings.TrimSuffix(dirSlash, "/") + "/",
-		matcher: sub,
-	})
+	key := strings.TrimSuffix(dirSlash, "/")
+	if m.nested == nil {
+		m.nested = map[string]*ignoreMatcher{}
+	}
+	m.nested[key] = sub
 }
 
 type ignorePattern struct {
@@ -171,12 +173,19 @@ func writeSegment(sb *strings.Builder, seg string) {
 
 // Match reports whether path (slash-separated, relative to stream root) is
 // ignored. isDir marks directory paths. Later patterns win (gitignore
-// precedence: negation overrides); nested .gitignore rules override root rules.
+// precedence: negation overrides); nested .gitignore rules override root rules
+// in O(depth) map lookups.
 func (m *ignoreMatcher) Match(path string, isDir bool) bool {
 	ignored := m.matchLocal(path, isDir)
-	for _, n := range m.nested {
-		if rel, ok := strings.CutPrefix(path, n.prefix); ok && rel != "" {
-			n.matcher.matchesAny(rel, isDir, &ignored)
+	if len(m.nested) == 0 {
+		return ignored
+	}
+	// Walk ancestor directories shallowest -> deepest so deeper rules win.
+	for i := 0; i < len(path); i++ {
+		if path[i] == '/' {
+			if sub, ok := m.nested[path[:i]]; ok {
+				sub.matchesAny(path[i+1:], isDir, &ignored)
+			}
 		}
 	}
 	return ignored
