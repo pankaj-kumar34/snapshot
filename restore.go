@@ -154,7 +154,7 @@ func (s *Store) Restore(ctx context.Context, id, target string, opts RestoreOpts
 		return err
 	}
 	if opts.Mirror {
-		return mirrorDelete(absTarget, entries)
+		return mirrorDelete(ctx, absTarget, entries)
 	}
 	return nil
 }
@@ -281,13 +281,15 @@ func (s *Store) restoreEntries(ctx context.Context, entries []Entry, target stri
 		return err
 	}
 	if opts.Mirror {
-		return mirrorDelete(absTarget, entries)
+		return mirrorDelete(ctx, absTarget, entries)
 	}
 	return nil
 }
 
 // mirrorDelete removes files (and now-empty dirs) in root not present in the snapshot.
-func mirrorDelete(root string, entries []Entry) error {
+// It checks ctx on every entry so a cancelled restore stops walking instead of
+// scanning the whole worktree to the end.
+func mirrorDelete(ctx context.Context, root string, entries []Entry) error {
 	keep := map[string]bool{}
 	for _, e := range entries {
 		keep[e.Path] = true
@@ -299,6 +301,9 @@ func mirrorDelete(root string, entries []Entry) error {
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
@@ -330,6 +335,9 @@ func mirrorDelete(root string, entries []Entry) error {
 	// remove empty dirs deepest-first
 	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
 	for _, d := range dirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		_ = os.Remove(d) // only succeeds if empty
 	}
 	return nil

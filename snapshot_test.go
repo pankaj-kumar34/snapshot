@@ -2,6 +2,8 @@ package snapshot
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -122,6 +124,22 @@ func TestRestoreMirrorDeletesExtras(t *testing.T) {
 	got, _ := os.ReadFile(target + "/keep.txt")
 	if string(got) != "x" {
 		t.Fatalf("keep.txt = %q", got)
+	}
+}
+
+func TestMirrorDeleteStopsOnCancelledContext(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 50; i++ {
+		writeFile(t, root, fmt.Sprintf("extra%d.txt", i), "y")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := mirrorDelete(ctx, root, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	left, _ := os.ReadDir(root)
+	if len(left) != 50 {
+		t.Fatalf("cancelled mirror delete removed files: %d left, want 50", len(left))
 	}
 }
 

@@ -6,6 +6,15 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-25
+
+### Fixed
+- **Cancellable mirror restore**: `Restore` with `Mirror` now checks the context
+  while deleting extra files and empty directories, so a cancelled restore stops
+  instead of walking the whole worktree to the end.
+
+## [0.4.0] - 2026-12-18
+
 ### Fixed
 - **Stat-cache false negatives**: a same-size edit whose mtime was preserved (as
   `cp -p`, `tar -x`, `rsync -a` and `git checkout` of an older blob all do) was
@@ -15,15 +24,6 @@ project adheres to [Semantic Versioning](https://semver.org/).
   re-read (git's "racy clean" rule), so edits made inside one timestamp tick on
   coarse-mtime filesystems are also caught. A steady-state no-op snapshot still
   performs no file reads and no index rewrite.
-
-### Added
-- `Entry.CTime` and `Entry.Ino`, populated from the platform stat (Linux, BSD
-  and macOS; zero elsewhere, where the racy rule is skipped). `cache/<stream>.stamp`
-  records the validating snapshot's start time.
-
-## [0.4.0] - 2026-12-18
-
-### Fixed
 - **GC/Prune racing snapshots**: `GC` and `Prune` now exclude running snapshots
   (shared/exclusive store lock). Previously a sweep between a snapshot's blob
   writes and its ref update could delete the new blobs, and `Prune` could
@@ -61,6 +61,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
   lost its misleading `-keep` flag.
 - `Events()` is documented as never closed.
 - Removed the remaining IBM license headers.
+
+### Added
+- `Entry.CTime` and `Entry.Ino`, populated from the platform stat (Linux, BSD
+  and macOS; zero elsewhere, where the racy rule is skipped). `cache/<stream>.stamp`
+  records the validating snapshot's start time.
 
 ## [0.3.3] - 2026-12-18
 
