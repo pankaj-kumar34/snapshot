@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sort"
@@ -35,7 +34,7 @@ Inspect
   log [-n N]                  history of the stream, newest first
   diff <idA> <idB>            files added/modified/deleted between snapshots
   diff -lines <idA> <idB>     same, with unified line diffs
-  ls <id>                     list files in a snapshot (git ls-tree)
+  ls <id>                     list files in a snapshot
   cat <id> <path>             print a file as of a snapshot
   stats                       object counts and store size
   verify                      check every object's integrity
@@ -274,7 +273,14 @@ func cmdLs(ctx context.Context, s *snapshot.Store, stream string, a []string) er
 	if err != nil {
 		return err
 	}
-	return runGit(s.Dir(), []string{"ls-tree", "-r", "-l", id})
+	entries, err := s.ListFiles(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		fmt.Printf("%s %s %8d  %s\n", e.Mode, short(e.Hash), e.Size, e.Path)
+	}
+	return nil
 }
 
 func cmdCat(ctx context.Context, s *snapshot.Store, stream string, a []string) error {
@@ -285,7 +291,12 @@ func cmdCat(ctx context.Context, s *snapshot.Store, stream string, a []string) e
 	if err != nil {
 		return err
 	}
-	return runGit(s.Dir(), []string{"cat-file", "-p", id + ":" + a[1]})
+	data, err := s.ReadFile(ctx, id, a[1])
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(data)
+	return err
 }
 
 func cmdStats(s *snapshot.Store) error {
@@ -427,22 +438,6 @@ func resolve(ctx context.Context, s *snapshot.Store, stream, ref string) (string
 	return match[0], nil
 }
 
-func runGit(storeDir string, args []string) error {
-	abs, err := filepath.Abs(storeDir)
-	if err != nil {
-		return err
-	}
-	// git plumbing only accepts a directory that has a HEAD file.
-	if head := filepath.Join(abs, "HEAD"); !exists(head) {
-		_ = os.WriteFile(head, []byte("ref: refs/streams/main\n"), 0o644)
-	}
-	c := exec.Command("git", append([]string{"--git-dir", abs}, args...)...)
-	c.Stdout, c.Stderr = os.Stdout, os.Stderr
-	return c.Run()
-}
-
-func exists(p string) bool { _, err := os.Stat(p); return err == nil }
-
 func short(h string) string {
 	if len(h) > 10 {
 		return h[:10]
@@ -506,9 +501,8 @@ func demo(ctx context.Context) error {
 	step("6. line-level diff")
 	_ = cmdDiff(ctx, s, "main", []string{"-lines", r1.Commit, r2.Commit})
 
-	step("7. the store is plain git: ls-tree and cat-file work on it")
-	_ = runGit(store, []string{"ls-tree", "-r", r2.Commit})
-	_ = runGit(store, []string{"cat-file", "-p", r2.Commit})
+	step("7. list files in the second snapshot")
+	_ = cmdLs(ctx, s, "main", []string{r2.Commit})
 
 	step("8. 'agent broke util.go' -> restore just that file from the first snapshot")
 	if err := s.RestorePath(ctx, r1.Commit, "pkg/util.go", work, snapshot.RestoreOpts{Force: true}); err != nil {

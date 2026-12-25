@@ -73,6 +73,49 @@ type DiffEntry struct {
 	State string // "A" added, "M" modified, "D" deleted
 }
 
+// ListFiles returns all file entries in commit id, sorted by path.
+func (s *Store) ListFiles(_ context.Context, id string) ([]Entry, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	s.maint.RLock()
+	defer s.maint.RUnlock()
+	m, err := s.readCommitMetaStore(id)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: resolve %s: %w", id, err)
+	}
+	entries, err := s.readTreeWithSizes(m.Tree)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	return entries, nil
+}
+
+// ReadFile returns the raw contents of path as stored in commit id.
+func (s *Store) ReadFile(_ context.Context, id, path string) ([]byte, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	s.maint.RLock()
+	defer s.maint.RUnlock()
+	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(path)))
+	m, err := s.readCommitMetaStore(id)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: resolve %s: %w", id, err)
+	}
+	entries, err := s.readTreeRecursive(m.Tree)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if e.Path == clean {
+			return s.readObject(e.Hash)
+		}
+	}
+	return nil, fmt.Errorf("snapshot: path %q not in snapshot %s: %w", path, id, ErrNotFound)
+}
+
 // Diff compares two snapshots by their commit ids (order-independent).
 // ctx is accepted for API symmetry with other store methods.
 func (s *Store) Diff(_ context.Context, a, b string) ([]DiffEntry, error) {
