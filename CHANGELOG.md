@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### Added
 - **Multi-folder agent-first API**: `SnapshotRoots`, `PreviewRevert` (read-only),
   incremental `RevertRoots` (skips unchanged files to preserve mtimes and
@@ -14,13 +16,23 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `Fork`, and `DeleteStream` (reclaim abandoned chat streams via `GC` without
   rewriting surviving IDs).
 - `SnapshotResult.Changed` reports whether a new commit was written.
+- `Harness.Checkpoint` now always returns the valid head commit `ID` even on
+  no-op turns, with `Checkpoint.IsNew` indicating whether a new commit was
+  created.
+- `Harness.Rollback` now uses incremental mirror restore (skips unchanged files
+  and invalidates in-memory stat cache).
 - `Harness.Fork` and `Harness.DeleteStream` helpers.
+- `Store.ListFiles` and `Store.ReadFile` helpers.
+- **Nested `.gitignore` support**: subfolder `.gitignore` rules are scoped to
+  their relative path with negation and deeper-rule precedence.
+- Parallel worker pool hashing in `SnapshotRoots` (`captureChangedRoots`).
 
 ### Changed
 - Removed Git alternates (`WithAlternates`, `WithExtraObjectDirs`,
   `HarnessOptions.UseGitAlternates`) and external pack delta decoding
   (`OFS_DELTA`/`REF_DELTA`) so snapshots are fully self-contained and never
   depend on `.git/objects`.
+- Removed `cmd/snapshotctl` CLI so the repository is library-only.
 
 ### Fixed
 - **Restore safety**: handle file↔directory type collisions, refuse traversing
@@ -36,6 +48,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - **racyClean**: check `MTime >= stamp` even when `CTime == 0`.
 - **Concurrency & FDs**: guard `Log`, `Diff`, `DiffLines`, `Restore`, and
   `RestorePath` with `s.maint.RLock()`; suppress watcher churn while restoring;
+  re-add watched directories on `.gitignore` changes and `ErrEventOverflow`;
   synchronize `Store.Close()` against active maintenance/reads; close old
   `*packReader` descriptors in `Pack()`.
 - **Object framing**: track zlib compression explicitly instead of sniffing
