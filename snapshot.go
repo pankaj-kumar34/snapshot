@@ -73,6 +73,7 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 	if err != nil {
 		return nil, err
 	}
+	newEntries = dropVanished(newEntries)
 
 	if len(changed) == 0 && len(oldEntries) == len(newEntries) {
 		// Nothing changed: refresh the cached stats (mtimes may have advanced)
@@ -393,12 +394,30 @@ func (s *Store) captureChanged(
 	}
 	for _, job := range pending {
 		e := job.e
+		if e.Hash == "" { // vanished mid-snapshot
+			if job.existed {
+				changed[e.Path] = struct{}{} // now a deletion
+			}
+			continue
+		}
 		if !job.existed || job.o.Hash != e.Hash || job.o.Mode != e.Mode {
 			changed[e.Path] = struct{}{}
 		}
 	}
 	markDeletions(old, cur, changed)
 	return changed, nil
+}
+
+// dropVanished removes entries whose file disappeared before it could be read
+// (Hash left empty by readEntry). Every successfully captured entry has a hash.
+func dropVanished(entries []Entry) []Entry {
+	out := entries[:0]
+	for _, e := range entries {
+		if e.Hash != "" {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // readJob pairs a pending entry with its previous state.
@@ -413,6 +432,12 @@ func (s *Store) readEntry(root string, e *Entry) error {
 	full := filepath.Join(root, filepath.FromSlash(e.Path))
 	data, err := os.ReadFile(full)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// File vanished between the scan and the read (concurrent
+			// delete). Leave Hash empty; the caller drops the entry.
+			e.Hash = ""
+			return nil
+		}
 		return fmt.Errorf("snapshot: read %s: %w", e.Path, err)
 	}
 	hash, err := gitHash(kindBlob, data)

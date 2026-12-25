@@ -6,6 +6,15 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-25
+
+### Fixed
+- **Files vanishing mid-snapshot**: a file deleted between the directory scan
+  and the content read (e.g. a plugin folder being removed) no longer aborts the
+  whole snapshot with `snapshot: read <path>: no such file or directory`. The
+  entry is dropped, or recorded as a deletion if it existed in the previous
+  snapshot.
+
 ## [0.4.1] - 2026-12-25
 
 ### Fixed
