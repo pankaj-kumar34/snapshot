@@ -8,8 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -156,7 +158,16 @@ func (s *Store) SnapshotRoots(ctx context.Context, stream string, roots map[stri
 	return res, nil
 }
 
+type rootReadJob struct {
+	e       *Entry
+	o       Entry
+	root    string
+	relPath string
+	existed bool
+}
+
 // captureChangedRoots is captureChanged for virtual-root paths (<folderID>/<relPath>).
+// Small batches run serially; larger batches use a bounded worker pool.
 func (s *Store) captureChangedRoots(
 	ctx context.Context, absRoots map[string]string, old, cur []Entry, stamp int64,
 ) (map[string]struct{}, error) {
@@ -165,10 +176,8 @@ func (s *Store) captureChangedRoots(
 		oldByPath[e.Path] = e
 	}
 	changed := map[string]struct{}{}
+	var pending []rootReadJob
 	for i := range cur {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		e := &cur[i]
 		o, existed := oldByPath[e.Path]
 		if reuseOrCapture(e, &o, existed, changed, stamp) {
@@ -182,25 +191,96 @@ func (s *Store) captureChangedRoots(
 		if !rok {
 			continue
 		}
-		local := *e
-		local.Path = relPath
-		if err := s.readEntry(root, &local); err != nil {
-			return nil, err
-		}
-		local.Path = e.Path
-		*e = local
-		if e.Hash == "" {
-			if existed {
-				changed[e.Path] = struct{}{}
+		pending = append(pending, rootReadJob{e: e, o: o, root: root, relPath: relPath, existed: existed})
+	}
+	if err := s.readRootEntriesParallel(ctx, pending); err != nil {
+		return nil, err
+	}
+	for i := range pending {
+		job := &pending[i]
+		if job.e.Hash == "" {
+			if job.existed {
+				changed[job.e.Path] = struct{}{}
 			}
 			continue
 		}
-		if !existed || o.Hash != e.Hash || o.Mode != e.Mode {
-			changed[e.Path] = struct{}{}
+		if !job.existed || job.o.Hash != job.e.Hash || job.o.Mode != job.e.Mode {
+			changed[job.e.Path] = struct{}{}
 		}
 	}
 	markDeletions(old, cur, changed)
 	return changed, nil
+}
+
+func (s *Store) readOneRootJob(job *rootReadJob) error {
+	local := *job.e
+	local.Path = job.relPath
+	if err := s.readEntry(job.root, &local); err != nil {
+		return err
+	}
+	local.Path = job.e.Path
+	*job.e = local
+	return nil
+}
+
+func (s *Store) readRootEntriesParallel(ctx context.Context, jobs []rootReadJob) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	if len(jobs) < parallelHashThreshold {
+		for i := range jobs {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err := s.readOneRootJob(&jobs[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	workers := min(defaultHashWorkers, runtime.NumCPU())
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	work := make(chan *rootReadJob)
+	errCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for j := range work {
+				if ctx.Err() != nil {
+					continue
+				}
+				if err := s.readOneRootJob(j); err != nil {
+					select {
+					case errCh <- err:
+						cancel()
+					default:
+					}
+				}
+			}
+		})
+	}
+	feedDone := make(chan struct{})
+	go func() {
+		defer close(feedDone)
+		for i := range jobs {
+			select {
+			case work <- &jobs[i]:
+			case <-ctx.Done():
+				close(work)
+				return
+			}
+		}
+		close(work)
+	}()
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		return err
+	default:
+	}
+	<-feedDone
+	return ctx.Err()
 }
 
 // splitVirtualEntries groups virtual-root entries by folderID.

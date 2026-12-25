@@ -261,7 +261,7 @@ func scanRoot(root string, maxFileSize int64, ign *ignoreMatcher, excludeStoreDi
 	if excludeStoreDir != "" {
 		resolvedStore = resolveExisting(excludeStoreDir)
 	}
-	sc := &scanContext{root: root, maxFileSize: maxFileSize, ign: ign, storeDir: resolvedStore}
+	sc := &scanContext{root: root, maxFileSize: maxFileSize, ign: ign.clone(), storeDir: resolvedStore}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs.ErrPermission) {
@@ -311,6 +311,11 @@ func (sc *scanContext) handleEntry(
 		return nil
 	}
 	if d.IsDir() {
+		if relSlash != "." {
+			if data, err := os.ReadFile(filepath.Join(path, ".gitignore")); err == nil {
+				sc.ign.addNested(relSlash, strings.Split(string(data), "\n"))
+			}
+		}
 		return nil
 	}
 	info, ierr := d.Info()

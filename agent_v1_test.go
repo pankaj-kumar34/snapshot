@@ -297,3 +297,47 @@ func TestMultiRootsSnapshotPreviewIncrementalRevertForkAndDelete(t *testing.T) {
 		t.Fatalf("Verify after Fork+DeleteStream+GC failed: %v", err)
 	}
 }
+
+func TestNestedGitignoreAndParallelSnapshotRoots(t *testing.T) {
+	ctx := context.Background()
+	s, _ := Open(t.TempDir())
+	defer s.Close()
+
+	work := t.TempDir()
+	// Root keeps *.log ignored, nested app/.gitignore ignores generated/ and un-ignores keep.log.
+	writeFile(t, work, ".gitignore", "*.log\n")
+	writeFile(t, work, "root.log", "ignored-at-root")
+	writeFile(t, work, "app/.gitignore", "generated/\n!keep.log\n")
+	writeFile(t, work, "app/generated/out.js", "ignored-in-app")
+	writeFile(t, work, "app/keep.log", "unignored-in-app")
+
+	// Add >= parallelHashThreshold files to exercise the parallel worker pool.
+	for i := range parallelHashThreshold + 4 {
+		writeFile(t, work, "app/src/file_"+string(rune('a'+i))+".txt", "data")
+	}
+
+	res, err := s.SnapshotRoots(ctx, "mono", map[string]string{"w": work})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := s.ListFiles(ctx, res.Commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	present := map[string]bool{}
+	for _, f := range files {
+		present[f.Path] = true
+	}
+	if present["w/root.log"] {
+		t.Error("expected w/root.log to be ignored")
+	}
+	if present["w/app/generated/out.js"] {
+		t.Error("expected w/app/generated/out.js to be ignored by nested .gitignore")
+	}
+	if !present["w/app/keep.log"] {
+		t.Error("expected w/app/keep.log to be un-ignored by nested .gitignore")
+	}
+	if !present["w/app/src/file_a.txt"] {
+		t.Error("expected parallel-hashed file to be present")
+	}
+}

@@ -13,6 +13,37 @@ import (
 // leading-slash anchoring, '*' and '**' wildcards, negation with '!'.
 type ignoreMatcher struct {
 	patterns []ignorePattern
+	nested   []nestedIgnore
+}
+
+type nestedIgnore struct {
+	prefix  string // slash-separated dir path relative to root
+	matcher *ignoreMatcher
+}
+
+func (m *ignoreMatcher) clone() *ignoreMatcher {
+	if m == nil {
+		return &ignoreMatcher{}
+	}
+	return &ignoreMatcher{
+		patterns: m.patterns,
+		nested:   append([]nestedIgnore(nil), m.nested...),
+	}
+}
+
+// addNested attaches rules from a subfolder's .gitignore scoped to dirSlash.
+func (m *ignoreMatcher) addNested(dirSlash string, lines []string) {
+	sub := &ignoreMatcher{}
+	for _, p := range lines {
+		sub.add(p)
+	}
+	if len(sub.patterns) == 0 {
+		return
+	}
+	m.nested = append(m.nested, nestedIgnore{
+		prefix:  strings.TrimSuffix(dirSlash, "/") + "/",
+		matcher: sub,
+	})
 }
 
 type ignorePattern struct {
@@ -140,16 +171,29 @@ func writeSegment(sb *strings.Builder, seg string) {
 
 // Match reports whether path (slash-separated, relative to stream root) is
 // ignored. isDir marks directory paths. Later patterns win (gitignore
-// precedence: negation overrides).
+// precedence: negation overrides); nested .gitignore rules override root rules.
 func (m *ignoreMatcher) Match(path string, isDir bool) bool {
+	ignored := m.matchLocal(path, isDir)
+	for _, n := range m.nested {
+		if rel, ok := strings.CutPrefix(path, n.prefix); ok && rel != "" {
+			n.matcher.matchesAny(rel, isDir, &ignored)
+		}
+	}
+	return ignored
+}
+
+func (m *ignoreMatcher) matchLocal(path string, isDir bool) bool {
 	ignored := false
+	m.matchesAny(path, isDir, &ignored)
+	return ignored
+}
+
+func (m *ignoreMatcher) matchesAny(path string, isDir bool, ignored *bool) {
 	for _, p := range m.patterns {
 		if p.dirOnly && !isDir {
-			// dir-only rules also apply to files *inside* the dir
 			if !p.re.MatchString(path) {
 				continue
 			}
-			// match a prefix dir: "node_modules/" should ignore node_modules/x
 			idx := strings.LastIndex(path, "/")
 			if idx < 0 || !p.re.MatchString(path[:idx]) {
 				continue
@@ -157,9 +201,8 @@ func (m *ignoreMatcher) Match(path string, isDir bool) bool {
 		} else if !p.re.MatchString(path) {
 			continue
 		}
-		ignored = !p.negate
+		*ignored = !p.negate
 	}
-	return ignored
 }
 
 // loadIgnore reads .gitignore at the stream root plus built-in ignores.

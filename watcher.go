@@ -114,6 +114,9 @@ func (s *Store) handleEvent(
 	if filepath.Base(ev.Name) == ".gitignore" &&
 		ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename|fsnotify.Remove) != 0 {
 		st.ign = loadIgnore(root)
+		if err := addRecursive(w, root, st.ign, root); err != nil {
+			s.emit(Event{Kind: EventWatcherError, Stream: stream, Err: err})
+		}
 	}
 	if ev.Op&fsnotify.Create != 0 && isDir(ev.Name) {
 		if err := addRecursive(w, root, st.ign, ev.Name); err != nil {
@@ -204,7 +207,10 @@ func (s *Store) watchLoop(
 			}
 			s.emit(Event{Kind: EventWatcherError, Stream: stream, Err: err})
 			if errors.Is(err, fsnotify.ErrEventOverflow) {
-				// Events were lost: schedule a snapshot to catch up.
+				// Events were lost: re-register dirs and schedule a catch-up snapshot.
+				if rerr := addRecursive(w, root, st.ign, root); rerr != nil {
+					s.emit(Event{Kind: EventWatcherError, Stream: stream, Err: rerr})
+				}
 				st.mu.Lock()
 				st.timer.Reset(opts.Debounce)
 				st.mu.Unlock()
