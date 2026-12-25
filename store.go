@@ -38,9 +38,9 @@ type Store struct {
 	maint     sync.RWMutex
 	restoring atomic.Int32 // >0 while Restore/Revert mutates a worktree
 	writers   map[string]*streamWriter
-	closed  bool
-	evOnce  sync.Once
-	evCh    chan Event
+	closed    bool
+	evOnce    sync.Once
+	evCh      chan Event
 }
 
 // Open opens (or initializes) a snapshot store at dir, which is conventionally

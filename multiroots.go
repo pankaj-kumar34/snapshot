@@ -47,13 +47,16 @@ func validateFolderID(id string) error {
 	return nil
 }
 
+// execPermMask matches any executable bit on a POSIX file mode.
+const execPermMask = 0o111
+
 // resolveRoots validates and absolutizes all folder roots.
-func resolveRoots(roots map[string]string) (map[string]string, []string, error) {
+func resolveRoots(roots map[string]string) (abs map[string]string, ids []string, err error) {
 	if len(roots) == 0 {
 		return nil, nil, errors.New("snapshot: empty roots map")
 	}
-	abs := make(map[string]string, len(roots))
-	ids := make([]string, 0, len(roots))
+	abs = make(map[string]string, len(roots))
+	ids = make([]string, 0, len(roots))
 	for id, root := range roots {
 		if err := validateFolderID(id); err != nil {
 			return nil, nil, err
@@ -217,7 +220,7 @@ func splitVirtualEntries(entries []Entry) map[string][]Entry {
 
 // fileMatchesEntry reports whether the file/symlink currently at dst matches
 // entry e in both type/mode and content hash (without modifying disk).
-func (s *Store) fileMatchesEntry(dst string, e Entry) bool {
+func (s *Store) fileMatchesEntry(dst string, e *Entry) bool {
 	fi, err := os.Lstat(dst)
 	if err != nil {
 		return false
@@ -237,7 +240,7 @@ func (s *Store) fileMatchesEntry(dst string, e Entry) bool {
 		return false
 	}
 	wantExec := e.Mode == modeExecutable
-	gotExec := fi.Mode()&0o111 != 0
+	gotExec := fi.Mode()&execPermMask != 0
 	if wantExec != gotExec {
 		return false
 	}
@@ -252,6 +255,42 @@ func (s *Store) fileMatchesEntry(dst string, e Entry) bool {
 	}
 	h, err := gitHash(kindBlob, data)
 	return err == nil && h == e.Hash
+}
+
+// previewFolder computes revert diffs for one folder root.
+func (s *Store) previewFolder(
+	ctx context.Context, folderID, absRoot string, targetEntries []Entry,
+) ([]DiffEntry, error) {
+	if s.insideStore(absRoot) {
+		return nil, errors.New("snapshot: refusing to preview inside the store itself")
+	}
+	keep := make(map[string]Entry, len(targetEntries))
+	var out []DiffEntry
+	for i := range targetEntries {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		e := &targetEntries[i]
+		keep[e.Path] = *e
+		dst := filepath.Join(absRoot, filepath.FromSlash(e.Path))
+		fi, lerr := os.Lstat(dst)
+		if os.IsNotExist(lerr) {
+			out = append(out, DiffEntry{Path: folderID + "/" + e.Path, State: "A"})
+			continue
+		}
+		if lerr != nil || fi.IsDir() || !s.fileMatchesEntry(dst, e) {
+			out = append(out, DiffEntry{Path: folderID + "/" + e.Path, State: "M"})
+		}
+	}
+	ign := s.checkpointIgnore(targetEntries)
+	extras, err := findExtraFiles(ctx, absRoot, keep, ign, s.dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, rel := range extras {
+		out = append(out, DiffEntry{Path: folderID + "/" + rel, State: "D"})
+	}
+	return out, nil
 }
 
 // PreviewRevert returns a read-only diff showing what RevertRoots would change
@@ -277,44 +316,57 @@ func (s *Store) PreviewRevert(ctx context.Context, id string, roots map[string]s
 	if err != nil {
 		return nil, err
 	}
-	byFolder := splitVirtualEntries(all)
-
 	var out []DiffEntry
-	for folderID, targetEntries := range byFolder {
+	for folderID, targetEntries := range splitVirtualEntries(all) {
 		absRoot, ok := absRoots[folderID]
 		if !ok {
 			continue
 		}
-		if s.insideStore(absRoot) {
-			return nil, errors.New("snapshot: refusing to preview inside the store itself")
-		}
-		keep := make(map[string]Entry, len(targetEntries))
-		for _, e := range targetEntries {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			keep[e.Path] = e
-			dst := filepath.Join(absRoot, filepath.FromSlash(e.Path))
-			fi, lerr := os.Lstat(dst)
-			if os.IsNotExist(lerr) {
-				out = append(out, DiffEntry{Path: folderID + "/" + e.Path, State: "A"})
-				continue
-			}
-			if lerr != nil || fi.IsDir() || !s.fileMatchesEntry(dst, e) {
-				out = append(out, DiffEntry{Path: folderID + "/" + e.Path, State: "M"})
-			}
-		}
-		ign := s.checkpointIgnore(targetEntries)
-		extras, err := findExtraFiles(ctx, absRoot, keep, ign, s.dir)
+		diffs, err := s.previewFolder(ctx, folderID, absRoot, targetEntries)
 		if err != nil {
 			return nil, err
 		}
-		for _, rel := range extras {
-			out = append(out, DiffEntry{Path: folderID + "/" + rel, State: "D"})
-		}
+		out = append(out, diffs...)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
+}
+
+// revertFolderEntries incrementally restores entries into absRoot and updates res.
+func (s *Store) revertFolderEntries(ctx context.Context, absRoot string, entries []Entry, res *RevertResult) error {
+	var toWrite []Entry
+	for i := range entries {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		dst := filepath.Join(absRoot, filepath.FromSlash(entries[i].Path))
+		if s.fileMatchesEntry(dst, &entries[i]) {
+			res.Skipped++
+			continue
+		}
+		toWrite = append(toWrite, entries[i])
+	}
+	if err := s.writeTreeEntries(ctx, absRoot, toWrite); err != nil {
+		return err
+	}
+	res.Written += len(toWrite)
+
+	ign := s.checkpointIgnore(entries)
+	deleted, err := mirrorDeleteCount(ctx, absRoot, entries, ign, s.dir)
+	res.Deleted += deleted
+	return err
+}
+
+// invalidateStreamCache drops in-memory stat and tree caches for stream.
+func (s *Store) invalidateStreamCache(stream string) {
+	if stream == "" {
+		return
+	}
+	w := s.writerFor(stream)
+	w.mu.Lock()
+	w.cache, w.cacheHead = nil, ""
+	w.trees, w.treesHead = nil, ""
+	w.mu.Unlock()
 }
 
 // RevertRoots incrementally restores every folder present in both commit id and
@@ -359,54 +411,36 @@ func (s *Store) RevertRoots(
 		return nil, err
 	}
 	byFolder := splitVirtualEntries(all)
-
-	folderIDs := make([]string, 0, len(byFolder))
-	for fid := range byFolder {
-		folderIDs = append(folderIDs, fid)
-	}
-	sort.Strings(folderIDs)
-
-	for _, fid := range folderIDs {
+	for _, fid := range sortedFolderKeys(byFolder) {
 		absRoot, ok := absRoots[fid]
 		if !ok {
 			continue
 		}
-		entries := byFolder[fid]
-		var toWrite []Entry
-		for _, e := range entries {
-			if ctx.Err() != nil {
-				return res, ctx.Err()
-			}
-			dst := filepath.Join(absRoot, filepath.FromSlash(e.Path))
-			if s.fileMatchesEntry(dst, e) {
-				res.Skipped++
-				continue
-			}
-			toWrite = append(toWrite, e)
-		}
-		if err := s.writeTreeEntries(ctx, absRoot, toWrite); err != nil {
-			return res, err
-		}
-		res.Written += len(toWrite)
-
-		ign := s.checkpointIgnore(entries)
-		deleted, err := mirrorDeleteCount(ctx, absRoot, entries, ign, s.dir)
-		res.Deleted += deleted
-		if err != nil {
+		if err := s.revertFolderEntries(ctx, absRoot, byFolder[fid], res); err != nil {
 			return res, err
 		}
 	}
-
-	// Invalidate in-memory stat cache for opts.Stream so the next SnapshotRoots
-	// sees the reverted file stats cleanly.
-	if opts.Stream != "" {
-		w := s.writerFor(opts.Stream)
-		w.mu.Lock()
-		w.cache, w.cacheHead = nil, ""
-		w.trees, w.treesHead = nil, ""
-		w.mu.Unlock()
-	}
+	s.invalidateStreamCache(opts.Stream)
 	return res, nil
+}
+
+func sortedFolderKeys(m map[string][]Entry) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// cleanSubPath validates and normalizes a relative path for RevertPath/RestorePath.
+func cleanSubPath(relPath string) (clean string, rootMatch bool, err error) {
+	clean = filepath.ToSlash(filepath.Clean(filepath.FromSlash(relPath)))
+	rootMatch = relPath == "" || clean == "."
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", false, fmt.Errorf("snapshot: path escapes target: %s", relPath)
+	}
+	return clean, rootMatch, nil
 }
 
 // RevertPath restores a single file or directory from a virtual-root commit
@@ -432,10 +466,9 @@ func (s *Store) RevertPath(
 	if s.insideStore(absRoot) {
 		return errors.New("snapshot: refusing to restore into the store itself")
 	}
-	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(relPath)))
-	rootMatch := relPath == "" || clean == "."
-	if clean == ".." || strings.HasPrefix(clean, "../") {
-		return fmt.Errorf("snapshot: path escapes target: %s", relPath)
+	clean, rootMatch, err := cleanSubPath(relPath)
+	if err != nil {
+		return err
 	}
 
 	s.maint.RLock()
@@ -451,24 +484,27 @@ func (s *Store) RevertPath(
 	if err != nil {
 		return err
 	}
-	byFolder := splitVirtualEntries(all)
-	entries, ok := byFolder[folderID]
+	entries, ok := splitVirtualEntries(all)[folderID]
 	if !ok {
 		return fmt.Errorf("snapshot: folder %q not in snapshot %s", folderID, id)
 	}
+	sel := selectEntriesInPlace(entries, clean, rootMatch)
+	if len(sel) == 0 {
+		return fmt.Errorf("snapshot: path %q not in folder %q of snapshot %s", relPath, folderID, id)
+	}
+	return s.writeTreeEntries(ctx, absRoot, sel)
+}
+
+func selectEntriesInPlace(entries []Entry, clean string, rootMatch bool) []Entry {
 	prefix := strings.TrimSuffix(clean, "/") + "/"
 	var sel []Entry
 	for _, e := range entries {
 		inDir := !rootMatch && strings.HasPrefix(e.Path, prefix)
 		if rootMatch || e.Path == clean || inDir {
-			// Always preserve the full relative path under absRoot.
 			sel = append(sel, e)
 		}
 	}
-	if len(sel) == 0 {
-		return fmt.Errorf("snapshot: path %q not in folder %q of snapshot %s", relPath, folderID, id)
-	}
-	return s.writeTreeEntries(ctx, absRoot, sel)
+	return sel
 }
 
 // Fork creates a new stream pointing to commit fromID (for chat branching).
@@ -551,36 +587,10 @@ func (s *Store) restoreIncremental(ctx context.Context, stream, id, root string)
 		return nil, err
 	}
 	res := &RevertResult{}
-	var toWrite []Entry
-	for _, e := range entries {
-		if ctx.Err() != nil {
-			return res, ctx.Err()
-		}
-		dst := filepath.Join(absRoot, filepath.FromSlash(e.Path))
-		if s.fileMatchesEntry(dst, e) {
-			res.Skipped++
-			continue
-		}
-		toWrite = append(toWrite, e)
-	}
-	if err := s.writeTreeEntries(ctx, absRoot, toWrite); err != nil {
+	if err := s.revertFolderEntries(ctx, absRoot, entries, res); err != nil {
 		return res, err
 	}
-	res.Written = len(toWrite)
-
-	ign := s.checkpointIgnore(entries)
-	deleted, err := mirrorDeleteCount(ctx, absRoot, entries, ign, s.dir)
-	res.Deleted = deleted
-	if err != nil {
-		return res, err
-	}
-	if stream != "" {
-		w := s.writerFor(stream)
-		w.mu.Lock()
-		w.cache, w.cacheHead = nil, ""
-		w.trees, w.treesHead = nil, ""
-		w.mu.Unlock()
-	}
+	s.invalidateStreamCache(stream)
 	return res, nil
 }
 
@@ -632,7 +642,8 @@ func findExtraFiles(
 	return extras, err
 }
 
-// mirrorDeleteCount is mirrorDelete returning the count of removed files.
+// mirrorDeleteCount removes files (and now-empty dirs) in root not present
+// in entries, returning the count of deleted files.
 func mirrorDeleteCount(
 	ctx context.Context, root string, entries []Entry, ign *ignoreMatcher, excludeStoreDir string,
 ) (int, error) {
@@ -656,28 +667,26 @@ func mirrorDeleteCount(
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
-		if resolvedStore != "" && d.IsDir() {
-			if resolved := resolveExisting(path); resolved == resolvedStore ||
-				strings.HasPrefix(resolved, resolvedStore+string(filepath.Separator)) {
-				return filepath.SkipDir
-			}
+		if isInsideDir(path, d, resolvedStore) {
+			return filepath.SkipDir
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil || rel == "." {
 			return err
 		}
 		relSlash := filepath.ToSlash(rel)
-		if d.IsDir() {
-			if ign.Match(relSlash, true) {
+		if ign.Match(relSlash, d.IsDir()) {
+			if d.IsDir() {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if d.IsDir() {
 			dirs = append(dirs, path)
 			return nil
 		}
-		if ign.Match(relSlash, false) {
-			return nil
-		}
 		if _, ok := keep[relSlash]; !ok {
+			//nolint:gosec // store/target-controlled path; entries came from our own tree
 			if err := os.Remove(path); err != nil {
 				return err
 			}
@@ -688,12 +697,24 @@ func mirrorDeleteCount(
 	if err != nil {
 		return deleted, err
 	}
+	return deleted, removeEmptyDirs(ctx, dirs)
+}
+
+func isInsideDir(path string, d fs.DirEntry, resolvedStore string) bool {
+	if resolvedStore == "" || !d.IsDir() {
+		return false
+	}
+	resolved := resolveExisting(path)
+	return resolved == resolvedStore || strings.HasPrefix(resolved, resolvedStore+string(filepath.Separator))
+}
+
+func removeEmptyDirs(ctx context.Context, dirs []string) error {
 	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
 	for _, d := range dirs {
 		if err := ctx.Err(); err != nil {
-			return deleted, err
+			return err
 		}
 		_ = os.Remove(d)
 	}
-	return deleted, nil
+	return nil
 }

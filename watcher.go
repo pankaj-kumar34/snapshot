@@ -148,6 +148,32 @@ func (s *Store) handleEvent(
 // watchLoop runs the select loop until ctx is canceled or the watcher dies.
 // Snapshots run in a single background goroutine so w.Events stays drained
 // under heavy write bursts.
+func (s *Store) runWatchSnapshot(
+	ctx context.Context, stream, root string, st *watchState, snapDone chan<- struct{},
+) {
+	defer func() {
+		st.mu.Lock()
+		st.lastSnap = time.Now()
+		st.first = false
+		st.mu.Unlock()
+		select {
+		case snapDone <- struct{}{}:
+		default:
+		}
+	}()
+	res, err := s.Snapshot(ctx, stream, root)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.emit(Event{Kind: EventSnapshotFailed, Stream: stream, Err: err})
+		}
+		return
+	}
+	if res.Commit == "" {
+		return
+	}
+	s.emit(Event{Kind: EventSnapshotCommitted, Stream: stream, Commit: res.Commit, Duration: res.Duration})
+}
+
 func (s *Store) watchLoop(
 	ctx context.Context, stream, root string, opts WatchOpts, w *fsnotify.Watcher, st *watchState,
 ) error {
@@ -160,29 +186,7 @@ func (s *Store) watchLoop(
 	startSnap := func() {
 		snapRunning = true
 		snapPending = false
-		wg.Go(func() {
-			defer func() {
-				st.mu.Lock()
-				st.lastSnap = time.Now()
-				st.first = false
-				st.mu.Unlock()
-				select {
-				case snapDone <- struct{}{}:
-				default:
-				}
-			}()
-			res, err := s.Snapshot(ctx, stream, root)
-			if err != nil {
-				if ctx.Err() == nil {
-					s.emit(Event{Kind: EventSnapshotFailed, Stream: stream, Err: err})
-				}
-				return
-			}
-			if res.Commit == "" {
-				return
-			}
-			s.emit(Event{Kind: EventSnapshotCommitted, Stream: stream, Commit: res.Commit, Duration: res.Duration})
-		})
+		wg.Go(func() { s.runWatchSnapshot(ctx, stream, root, st, snapDone) })
 	}
 
 	for {

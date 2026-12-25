@@ -367,13 +367,12 @@ func (s *Store) RestorePath(ctx context.Context, id, path, target string, opts R
 	s.restoring.Add(1)
 	defer s.restoring.Add(-1)
 
-	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(path)))
-	rootMatch := path == "" || clean == "."
+	clean, rootMatch, err := cleanSubPath(path)
+	if err != nil {
+		return err
+	}
 	if opts.Mirror && !rootMatch {
 		return errors.New("snapshot: RestoreOpts.Mirror is not supported on a sub-path (use Restore for full mirror)")
-	}
-	if clean == ".." || strings.HasPrefix(clean, "../") {
-		return fmt.Errorf("snapshot: path escapes target: %s", path)
 	}
 	m, err := s.readCommitMetaStore(id)
 	if err != nil {
@@ -383,14 +382,20 @@ func (s *Store) RestorePath(ctx context.Context, id, path, target string, opts R
 	if err != nil {
 		return err
 	}
+	sel := selectPathEntries(all, clean, rootMatch)
+	if len(sel) == 0 {
+		return fmt.Errorf("snapshot: path %q not in snapshot %s", path, id)
+	}
+	return s.restoreEntries(ctx, sel, target, opts)
+}
+
+func selectPathEntries(all []Entry, clean string, rootMatch bool) []Entry {
 	prefix := strings.TrimSuffix(clean, "/") + "/"
 	var sel []Entry
 	for _, e := range all {
 		inDir := !rootMatch && len(e.Path) > len(prefix) && e.Path[:len(prefix)] == prefix
 		if rootMatch || e.Path == clean || inDir {
-			// single file: preserve its FULL path under target so
-			// restoring into the worktree overwrites in place; directory
-			// contents are re-rooted under the target
+			// Single file preserves its full path; directory contents are re-rooted.
 			rel := e.Path
 			if inDir {
 				rel = e.Path[len(prefix):]
@@ -398,10 +403,7 @@ func (s *Store) RestorePath(ctx context.Context, id, path, target string, opts R
 			sel = append(sel, Entry{Path: rel, Mode: e.Mode, Hash: e.Hash, Size: e.Size})
 		}
 	}
-	if len(sel) == 0 {
-		return fmt.Errorf("snapshot: path %q not in snapshot %s", path, id)
-	}
-	return s.restoreEntries(ctx, sel, target, opts)
+	return sel
 }
 
 // restoreEntries writes pre-selected entries (already re-rooted) to target.
@@ -427,70 +429,11 @@ func (s *Store) restoreEntries(ctx context.Context, entries []Entry, target stri
 }
 
 // mirrorDelete removes files (and now-empty dirs) in root not present in the snapshot.
-// It checks ctx on every entry so a cancelled restore stops walking instead of
+// It checks ctx on every entry so a canceled restore stops walking instead of
 // scanning the whole worktree to the end.
 func mirrorDelete(ctx context.Context, root string, entries []Entry, ign *ignoreMatcher, excludeStoreDir string) error {
-	keep := map[string]bool{}
-	for _, e := range entries {
-		keep[e.Path] = true
-	}
-	resolvedStore := ""
-	if excludeStoreDir != "" {
-		resolvedStore = resolveExisting(excludeStoreDir)
-	}
-	if ign == nil {
-		ign = newIgnoreMatcher(nil)
-	}
-	var dirs []string
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
-		if resolvedStore != "" && d.IsDir() {
-			if resolved := resolveExisting(path); resolved == resolvedStore ||
-				strings.HasPrefix(resolved, resolvedStore+string(filepath.Separator)) {
-				return filepath.SkipDir
-			}
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return nil
-		}
-		relSlash := filepath.ToSlash(rel)
-		if d.IsDir() {
-			if ign.Match(relSlash, true) {
-				return filepath.SkipDir // don't traverse or delete ignored dirs
-			}
-			dirs = append(dirs, path)
-			return nil
-		}
-		if ign.Match(relSlash, false) {
-			return nil
-		}
-		if !keep[relSlash] {
-			//nolint:gosec // store/target-controlled path; entries came from our own tree
-			return os.Remove(path)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	// remove empty dirs deepest-first
-	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
-	for _, d := range dirs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		_ = os.Remove(d) // only succeeds if empty
-	}
-	return nil
+	_, err := mirrorDeleteCount(ctx, root, entries, ign, excludeStoreDir)
+	return err
 }
 
 func dirIsEmpty(path string) (bool, error) {
