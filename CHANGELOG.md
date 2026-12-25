@@ -6,6 +6,22 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-26
+
+### Fixed
+- `checkpointIgnore` now loads nested `.gitignore` blobs from the target
+  checkpoint so `Restore`, `PreviewRevert`, and `RevertRoots` do not delete
+  files ignored by subfolder `.gitignore` rules.
+- `fileMatchesEntry` now checks `MaxFileSize` / known size and streams content
+  directly into SHA-1 via `io.Copy` instead of `io.ReadAll`.
+
+### Performance
+- `scanRoot`, `findExtraFiles`, and `mirrorDeleteCount` skip per-directory
+  `filepath.EvalSymlinks` calls when the store directory is outside the scanned
+  root (`storeDirIfInsideRoot`).
+- `Store.ReadFile` now descends tree objects component-by-component instead of
+  walking the entire recursive tree.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

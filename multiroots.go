@@ -2,6 +2,9 @@ package snapshot
 
 import (
 	"context"
+	//nolint:gosec // SHA-1 is mandated by the Git object format; not used for security.
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -324,17 +327,25 @@ func (s *Store) fileMatchesEntry(dst string, e *Entry) bool {
 	if wantExec != gotExec {
 		return false
 	}
+	if maxSize := s.maxFileSize(); maxSize > 0 && fi.Size() > maxSize {
+		return false
+	}
+	if e.Size > 0 && fi.Size() != e.Size {
+		return false
+	}
 	f, err := openNoFollow(dst)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	data, err := io.ReadAll(f)
-	if err != nil {
+	// Stream directly into SHA-1 with no full-file heap allocation.
+	//nolint:gosec // Git object IDs are SHA-1 by specification.
+	h := sha1.New()
+	fmt.Fprintf(h, "%s %d\x00", kindBlob, fi.Size())
+	if _, err := io.Copy(h, f); err != nil {
 		return false
 	}
-	h, err := gitHash(kindBlob, data)
-	return err == nil && h == e.Hash
+	return hex.EncodeToString(h.Sum(nil)) == e.Hash
 }
 
 // previewFolder computes revert diffs for one folder root.
@@ -679,10 +690,7 @@ func (s *Store) restoreIncremental(ctx context.Context, stream, id, root string)
 func findExtraFiles(
 	ctx context.Context, root string, keep map[string]Entry, ign *ignoreMatcher, excludeStoreDir string,
 ) ([]string, error) {
-	resolvedStore := ""
-	if excludeStoreDir != "" {
-		resolvedStore = resolveExisting(excludeStoreDir)
-	}
+	resolvedStore := storeDirIfInsideRoot(root, excludeStoreDir)
 	if ign == nil {
 		ign = newIgnoreMatcher(nil)
 	}
@@ -731,10 +739,7 @@ func mirrorDeleteCount(
 	for _, e := range entries {
 		keep[e.Path] = e
 	}
-	resolvedStore := ""
-	if excludeStoreDir != "" {
-		resolvedStore = resolveExisting(excludeStoreDir)
-	}
+	resolvedStore := storeDirIfInsideRoot(root, excludeStoreDir)
 	if ign == nil {
 		ign = newIgnoreMatcher(nil)
 	}
@@ -778,6 +783,20 @@ func mirrorDeleteCount(
 		return deleted, err
 	}
 	return deleted, removeEmptyDirs(ctx, dirs)
+}
+
+// storeDirIfInsideRoot returns the symlink-resolved store path only when it
+// lies inside root; otherwise "" so directory walks skip per-dir EvalSymlinks.
+func storeDirIfInsideRoot(root, excludeStoreDir string) string {
+	if excludeStoreDir == "" {
+		return ""
+	}
+	resolvedStore := resolveExisting(excludeStoreDir)
+	resolvedRoot := resolveExisting(root)
+	if resolvedStore == resolvedRoot || strings.HasPrefix(resolvedStore, resolvedRoot+string(filepath.Separator)) {
+		return resolvedStore
+	}
+	return ""
 }
 
 func isInsideDir(path string, d fs.DirEntry, resolvedStore string) bool {

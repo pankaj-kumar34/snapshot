@@ -257,10 +257,7 @@ func (s *Store) loadEntriesFor(w *streamWriter, stream string) ([]Entry, *statCa
 func scanRoot(root string, maxFileSize int64, ign *ignoreMatcher, excludeStoreDir string) ([]Entry, int, error) {
 	var entries []Entry
 	var skipped int
-	resolvedStore := ""
-	if excludeStoreDir != "" {
-		resolvedStore = resolveExisting(excludeStoreDir)
-	}
+	resolvedStore := storeDirIfInsideRoot(root, excludeStoreDir)
 	sc := &scanContext{root: root, maxFileSize: maxFileSize, ign: ign.clone(), storeDir: resolvedStore}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {

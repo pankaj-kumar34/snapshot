@@ -340,4 +340,28 @@ func TestNestedGitignoreAndParallelSnapshotRoots(t *testing.T) {
 	if !present["w/app/src/file_a.txt"] {
 		t.Error("expected parallel-hashed file to be present")
 	}
+
+	// ReadFile direct lookup.
+	got, err := s.ReadFile(ctx, res.Commit, "w/app/keep.log")
+	if err != nil || string(got) != "unignored-in-app" {
+		t.Fatalf("ReadFile = %q, err=%v", got, err)
+	}
+	if _, err := s.ReadFile(ctx, res.Commit, "w/app/src"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ReadFile on dir should return ErrNotFound, got %v", err)
+	}
+
+	// PreviewRevert & RevertRoots must respect nested .gitignore (not delete app/generated/out.js).
+	preview, err := s.PreviewRevert(ctx, res.Commit, map[string]string{"w": work})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preview) != 0 {
+		t.Fatalf("expected empty preview with nested .gitignore, got %+v", preview)
+	}
+	if _, err := s.RevertRoots(ctx, res.Commit, map[string]string{"w": work}, RevertOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(work, "app/generated/out.js")); err != nil {
+		t.Fatalf("nested-.gitignore file was deleted on revert: %v", err)
+	}
 }

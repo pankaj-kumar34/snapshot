@@ -92,7 +92,8 @@ func (s *Store) ListFiles(_ context.Context, id string) ([]Entry, error) {
 	return entries, nil
 }
 
-// ReadFile returns the raw contents of path as stored in commit id.
+// ReadFile returns the raw contents of path as stored in commit id by descending
+// only the tree objects along path (never walking unrelated directories).
 func (s *Store) ReadFile(_ context.Context, id, path string) ([]byte, error) {
 	if err := s.checkOpen(); err != nil {
 		return nil, err
@@ -100,20 +101,60 @@ func (s *Store) ReadFile(_ context.Context, id, path string) ([]byte, error) {
 	s.maint.RLock()
 	defer s.maint.RUnlock()
 	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(path)))
+	if clean == "." || clean == "" || clean == ".." || strings.HasPrefix(clean, "../") {
+		return nil, fmt.Errorf("snapshot: path %q not in snapshot %s: %w", path, id, ErrNotFound)
+	}
 	m, err := s.readCommitMetaStore(id)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: resolve %s: %w", id, err)
 	}
-	entries, err := s.readTreeRecursive(m.Tree)
+	hash, err := s.lookupTreePath(m.Tree, strings.Split(clean, "/"))
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("snapshot: path %q not in snapshot %s: %w", path, id, ErrNotFound)
+		}
 		return nil, err
 	}
-	for _, e := range entries {
-		if e.Path == clean {
-			return s.readObject(e.Hash)
-		}
+	return s.readObject(hash)
+}
+
+// lookupTreePath descends tree objects component-by-component to find a blob hash.
+func (s *Store) lookupTreePath(treeHash string, parts []string) (string, error) {
+	data, err := s.readObject(treeHash)
+	if err != nil {
+		return "", fmt.Errorf("snapshot: read tree %s: %w", treeHash, err)
 	}
-	return nil, fmt.Errorf("snapshot: path %q not in snapshot %s: %w", path, id, ErrNotFound)
+	want := parts[0]
+	isLeaf := len(parts) == 1
+	for len(data) > 0 {
+		sp := indexByte(data, ' ')
+		if sp < 0 {
+			return "", fmt.Errorf("snapshot: corrupt tree %s", treeHash)
+		}
+		nul := indexByte(data[sp+1:], 0)
+		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
+			return "", fmt.Errorf("snapshot: corrupt tree %s", treeHash)
+		}
+		mode := string(data[:sp])
+		name := string(data[sp+1 : sp+1+nul])
+		raw := data[sp+2+nul : sp+2+nul+sha1RawLen]
+		data = data[sp+2+nul+sha1RawLen:]
+		if name != want {
+			continue
+		}
+		childHash := encodeHex(raw)
+		if isLeaf {
+			if mode == "40000" {
+				return "", ErrNotFound
+			}
+			return childHash, nil
+		}
+		if mode != "40000" {
+			return "", ErrNotFound
+		}
+		return s.lookupTreePath(childHash, parts[1:])
+	}
+	return "", ErrNotFound
 }
 
 // Diff compares two snapshots by their commit ids (order-independent).
@@ -233,18 +274,33 @@ func prepareRestoreTarget(absTarget string, opts RestoreOpts) error {
 	return nil
 }
 
-// checkpointIgnore builds an ignoreMatcher from the checkpoint's .gitignore
-// blob (if any) plus built-in ignores, so mirror deletion ignores only what
-// the target checkpoint ignores — not files added by the agent afterward.
+// checkpointIgnore builds an ignoreMatcher from the checkpoint's root and
+// nested .gitignore blobs (if any) plus built-in ignores, so mirror deletion
+// respects only what the target checkpoint ignores.
 func (s *Store) checkpointIgnore(entries []Entry) *ignoreMatcher {
+	var rootLines []string
+	var nested []Entry
 	for _, e := range entries {
-		if e.Path == ".gitignore" && e.Mode != modeSymlink {
+		if e.Mode == modeSymlink {
+			continue
+		}
+		if e.Path == ".gitignore" {
 			if data, err := s.readObject(e.Hash); err == nil {
-				return newIgnoreMatcher(strings.Split(string(data), "\n"))
+				rootLines = strings.Split(string(data), "\n")
 			}
+		} else if strings.HasSuffix(e.Path, "/.gitignore") {
+			nested = append(nested, e)
 		}
 	}
-	return newIgnoreMatcher(nil)
+	ign := newIgnoreMatcher(rootLines)
+	sort.Slice(nested, func(i, j int) bool { return nested[i].Path < nested[j].Path })
+	for _, e := range nested {
+		if data, err := s.readObject(e.Hash); err == nil {
+			dirSlash := strings.TrimSuffix(e.Path, "/.gitignore")
+			ign.addNested(dirSlash, strings.Split(string(data), "\n"))
+		}
+	}
+	return ign
 }
 
 // ensureParentDirsSafe creates every parent directory component of relPath
