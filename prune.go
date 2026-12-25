@@ -168,7 +168,7 @@ func (s *Store) pruneStream(
 // rewriteCommit re-creates commit m with a new parent ID, preserving its tree,
 // timestamp, stream and change counts.
 func (s *Store) rewriteCommit(m *CommitMeta, newParent string) (string, error) {
-	return s.writeCommitAt(m.Stream, m.Tree, newParent, m.FilesChanged, m.BytesChanged, m.Time)
+	return s.writeCommitAt(m.Stream, m.Tree, newParent, m.FilesChanged, m.BytesChanged, m.Time, m.Roots)
 }
 
 var _ = filepath.Join

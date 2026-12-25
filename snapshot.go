@@ -80,7 +80,7 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 	}
 	newEntries = dropVanished(newEntries)
 
-	if len(changed) == 0 && len(oldEntries) == len(newEntries) {
+	if head != "" && len(changed) == 0 && len(oldEntries) == len(newEntries) {
 		// Nothing changed: refresh the cached stats (mtimes may have advanced)
 		// and let the racy stamp move on so re-read entries settle.
 		cache.replace(newEntries)
@@ -91,7 +91,7 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 		return &SnapshotResult{Duration: time.Since(start)}, nil
 	}
 
-	res, err := s.commitSnapshot(w, stream, oldEntries, newEntries, changed, skipped, cache, start)
+	res, err := s.commitSnapshot(w, stream, oldEntries, newEntries, changed, skipped, cache, start, nil)
 	if err != nil {
 		w.cache, w.cacheHead = nil, ""
 		w.trees, w.treesHead = nil, ""
@@ -118,7 +118,7 @@ func resolveRoot(root string) (string, error) {
 // refreshes the stat-cache.
 func (s *Store) commitSnapshot(
 	w *streamWriter, stream string, oldEntries, newEntries []Entry,
-	changed map[string]struct{}, skipped int, cache *statCache, start time.Time,
+	changed map[string]struct{}, skipped int, cache *statCache, start time.Time, rootIDs []string,
 ) (*SnapshotResult, error) {
 	if err := s.writeChangedBlobs(newEntries); err != nil {
 		return nil, err
@@ -143,7 +143,7 @@ func (s *Store) commitSnapshot(
 		return nil, wrapCommitErr(err)
 	}
 	bc := bytesChangedOf(changed, oldEntries, entries)
-	commitHash, err := s.writeCommit(stream, treeHash, parent, len(changed), bc)
+	commitHash, err := s.writeCommit(stream, treeHash, parent, len(changed), bc, rootIDs)
 	if err != nil {
 		return nil, wrapCommitErr(err)
 	}
@@ -645,14 +645,16 @@ func stripContent(entries []Entry) []Entry {
 }
 
 // writeCommit serializes and stores a commit object.
-func (s *Store) writeCommit(stream, tree, parent string, filesChanged int, bytesChanged int64) (string, error) {
-	return s.writeCommitAt(stream, tree, parent, filesChanged, bytesChanged, time.Now())
+func (s *Store) writeCommit(
+	stream, tree, parent string, filesChanged int, bytesChanged int64, rootIDs []string,
+) (string, error) {
+	return s.writeCommitAt(stream, tree, parent, filesChanged, bytesChanged, time.Now(), rootIDs)
 }
 
 // writeCommitAt is writeCommit with an explicit commit time (used by Prune to
 // preserve the original timestamps of rewritten commits).
 func (s *Store) writeCommitAt(
-	stream, tree, parent string, filesChanged int, bytesChanged int64, at time.Time,
+	stream, tree, parent string, filesChanged int, bytesChanged int64, at time.Time, rootIDs []string,
 ) (string, error) {
 	now := at.UTC()
 	var buf bytes.Buffer
@@ -670,6 +672,9 @@ func (s *Store) writeCommitAt(
 	fmt.Fprintf(&buf, "snapshot\n\nSnapshot-Stream: %s\n", stream)
 	fmt.Fprintf(&buf, "Snapshot-Files-Changed: %d\n", filesChanged)
 	fmt.Fprintf(&buf, "Snapshot-Bytes-Changed: %d\n", bytesChanged)
+	if len(rootIDs) > 0 {
+		fmt.Fprintf(&buf, "Snapshot-Roots: %s\n", strings.Join(rootIDs, ","))
+	}
 	return s.writeObject(kindCommit, buf.Bytes())
 }
 
@@ -682,6 +687,7 @@ type CommitMeta struct {
 	Time         time.Time
 	FilesChanged int
 	BytesChanged int64
+	Roots        []string
 }
 
 // readCommitMetaStore reads commit metadata through the pack-aware object
@@ -731,6 +737,11 @@ func parseCommitPayload(hash string, framed []byte) (*CommitMeta, error) {
 		case strings.HasPrefix(line, "Snapshot-Bytes-Changed: "):
 			if n, err := strconv.ParseInt(strings.TrimPrefix(line, "Snapshot-Bytes-Changed: "), 10, 64); err == nil {
 				m.BytesChanged = n
+			}
+		case strings.HasPrefix(line, "Snapshot-Roots: "):
+			raw := strings.TrimSpace(strings.TrimPrefix(line, "Snapshot-Roots: "))
+			if raw != "" {
+				m.Roots = strings.Split(raw, ",")
 			}
 		}
 	}

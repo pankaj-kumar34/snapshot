@@ -365,3 +365,106 @@ func TestNestedGitignoreAndParallelSnapshotRoots(t *testing.T) {
 		t.Fatalf("nested-.gitignore file was deleted on revert: %v", err)
 	}
 }
+
+func TestEmptyFolderBaselineAndRollback(t *testing.T) {
+	ctx := context.Background()
+	work := t.TempDir()
+	storeDir := filepath.Join(t.TempDir(), ".snapshot")
+
+	h, err := NewHarness(work, HarnessOptions{StoreDir: storeDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	// First checkpoint of an empty folder must still create a real root commit.
+	cp1, err := h.Checkpoint(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp1.ID == "" || !cp1.IsNew {
+		t.Fatalf("empty folder baseline: got %+v, want non-empty ID and IsNew=true", cp1)
+	}
+
+	// Second checkpoint of the still-empty folder returns the same ID with IsNew=false.
+	cp2, err := h.Checkpoint(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp2.ID != cp1.ID || cp2.IsNew {
+		t.Fatalf("second empty checkpoint: got %+v, want ID=%s IsNew=false", cp2, cp1.ID)
+	}
+
+	// First turn creates a file; undoing back to cp1 must empty the folder.
+	writeFile(t, work, "new.txt", "created in turn 1")
+	after, err := h.Checkpoint(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.IsNew || after.ID == cp1.ID {
+		t.Fatalf("expected new commit after creating file, got %+v", after)
+	}
+
+	if err := h.Rollback(ctx, cp1.ID); err != nil {
+		t.Fatalf("Rollback to empty baseline failed: %v", err)
+	}
+	entries, err := os.ReadDir(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected empty folder after rollback, got %v", entries)
+	}
+}
+
+func TestSnapshotRootsWithEmptyFolder(t *testing.T) {
+	ctx := context.Background()
+	s, _ := Open(t.TempDir())
+	defer s.Close()
+
+	emptyRoot := t.TempDir()
+	nonEmptyRoot := t.TempDir()
+	extraRoot := t.TempDir()
+	writeFile(t, nonEmptyRoot, "keep.txt", "v1")
+	writeFile(t, extraRoot, "later.txt", "do not delete")
+
+	roots := map[string]string{"empty": emptyRoot, "main": nonEmptyRoot}
+	r1, err := s.SnapshotRoots(ctx, "chat-empty", roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.Commit == "" || !r1.Changed {
+		t.Fatalf("first SnapshotRoots: got %+v", r1)
+	}
+
+	// Second snapshot with no changes returns the same ID and Changed=false.
+	r2, err := s.SnapshotRoots(ctx, "chat-empty", roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.Commit != r1.Commit || r2.Changed {
+		t.Fatalf("second SnapshotRoots: got %+v, want Commit=%s Changed=false", r2, r1.Commit)
+	}
+
+	// Create a file in the previously-empty root.
+	writeFile(t, emptyRoot, "new.txt", "hello")
+	allRoots := map[string]string{"empty": emptyRoot, "main": nonEmptyRoot, "extra": extraRoot}
+	preview, err := s.PreviewRevert(ctx, r1.Commit, allRoots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preview) != 1 || preview[0].Path != "empty/new.txt" || preview[0].State != "D" {
+		t.Fatalf("unexpected preview: %+v", preview)
+	}
+
+	if _, err := s.RevertRoots(ctx, r1.Commit, allRoots, RevertOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(emptyRoot, "new.txt")); !os.IsNotExist(err) {
+		t.Fatal("expected empty/new.txt to be deleted on revert")
+	}
+	// Root added after r1 must remain untouched.
+	if _, err := os.Stat(filepath.Join(extraRoot, "later.txt")); err != nil {
+		t.Fatalf("extra/later.txt should not be deleted: %v", err)
+	}
+}

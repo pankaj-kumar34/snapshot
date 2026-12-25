@@ -128,29 +128,26 @@ func (s *Store) SnapshotRoots(ctx context.Context, stream string, roots map[stri
 	}
 	allEntries = dropVanished(allEntries)
 
-	if len(changed) == 0 && len(oldEntries) == len(allEntries) {
-		cache.replace(allEntries)
-		//nolint:errcheck // best-effort cache save
-		cache.saveIfDirty(s.dir, stream)
-		advanceStamp(s.dir, stream, stamp, start.UnixNano(), cache.entries)
-		w.cache, w.cacheHead = cache, head
-		tree := ""
-		if head != "" {
-			if m, merr := s.readCommitMetaStore(head); merr == nil {
-				tree = m.Tree
-			}
+	if head != "" && len(changed) == 0 && len(oldEntries) == len(allEntries) {
+		m, merr := s.readCommitMetaStore(head)
+		if merr == nil && sameSortedStrings(m.Roots, ids) {
+			cache.replace(allEntries)
+			//nolint:errcheck // best-effort cache save
+			cache.saveIfDirty(s.dir, stream)
+			advanceStamp(s.dir, stream, stamp, start.UnixNano(), cache.entries)
+			w.cache, w.cacheHead = cache, head
+			return &SnapshotResult{
+				Commit:   head,
+				Tree:     m.Tree,
+				Parent:   head,
+				Changed:  false,
+				Skipped:  totalSkipped,
+				Duration: time.Since(start),
+			}, nil
 		}
-		return &SnapshotResult{
-			Commit:   head,
-			Tree:     tree,
-			Parent:   head,
-			Changed:  false,
-			Skipped:  totalSkipped,
-			Duration: time.Since(start),
-		}, nil
 	}
 
-	res, err := s.commitSnapshot(w, stream, oldEntries, allEntries, changed, totalSkipped, cache, start)
+	res, err := s.commitSnapshot(w, stream, oldEntries, allEntries, changed, totalSkipped, cache, start, ids)
 	if err != nil {
 		w.cache, w.cacheHead = nil, ""
 		w.trees, w.treesHead = nil, ""
@@ -407,8 +404,9 @@ func (s *Store) PreviewRevert(ctx context.Context, id string, roots map[string]s
 	if err != nil {
 		return nil, err
 	}
+	byFolder := splitVirtualEntriesWithRoots(all, m.Roots)
 	var out []DiffEntry
-	for folderID, targetEntries := range splitVirtualEntries(all) {
+	for folderID, targetEntries := range byFolder {
 		absRoot, ok := absRoots[folderID]
 		if !ok {
 			continue
@@ -501,7 +499,7 @@ func (s *Store) RevertRoots(
 	if err != nil {
 		return nil, err
 	}
-	byFolder := splitVirtualEntries(all)
+	byFolder := splitVirtualEntriesWithRoots(all, m.Roots)
 	for _, fid := range sortedFolderKeys(byFolder) {
 		absRoot, ok := absRoots[fid]
 		if !ok {
@@ -513,6 +511,30 @@ func (s *Store) RevertRoots(
 	}
 	s.invalidateStreamCache(opts.Stream)
 	return res, nil
+}
+
+// splitVirtualEntriesWithRoots groups virtual-root entries by folderID and
+// ensures every folder recorded in metaRoots is present (even if empty).
+func splitVirtualEntriesWithRoots(entries []Entry, metaRoots []string) map[string][]Entry {
+	out := splitVirtualEntries(entries)
+	for _, id := range metaRoots {
+		if _, ok := out[id]; !ok {
+			out[id] = nil
+		}
+	}
+	return out
+}
+
+func sameSortedStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func sortedFolderKeys(m map[string][]Entry) []string {

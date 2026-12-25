@@ -6,6 +6,25 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-26
+
+### Fixed
+- **Empty-folder baseline commit**: `Snapshot`, `SnapshotRoots`, and
+  `Harness.Checkpoint` now create a root commit with an empty tree when a
+  stream has no head yet — even if the folder is empty — so the returned ID is
+  never `""` and the first turn of a new chat can be undone cleanly.
+  Subsequent no-op snapshots on the still-empty folder return the same ID with
+  `Changed`/`IsNew` set to `false`.
+- **Empty roots in `SnapshotRoots`**: recorded root IDs in the `Snapshot-Roots`
+  commit trailer so `PreviewRevert` and `RevertRoots` delete files later added
+  to a previously-empty root while still leaving folders added after that
+  commit untouched.
+
+### Performance
+- Avoided full `oldByPath`/`nowByPath` map allocations in `bytesChangedOf`.
+- Indexed nested `.gitignore` matchers by directory path for `O(depth)` lookup
+  in `ignoreMatcher.Match`.
+
 ## [0.5.1] - 2026-12-26
 
 ### Fixed
