@@ -523,6 +523,67 @@ func (s *Store) DeleteStream(stream string) error {
 	return nil
 }
 
+// restoreIncremental incrementally mirror-restores a single-folder commit into
+// root, skipping unchanged files (preserving mtimes) and invalidating stream's
+// in-memory stat cache.
+func (s *Store) restoreIncremental(ctx context.Context, stream, id, root string) (*RevertResult, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	absRoot, err := resolveRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	if s.insideStore(absRoot) {
+		return nil, errors.New("snapshot: refusing to restore into the store itself")
+	}
+	s.maint.RLock()
+	defer s.maint.RUnlock()
+	s.restoring.Add(1)
+	defer s.restoring.Add(-1)
+
+	m, err := s.readCommitMetaStore(id)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: resolve %s: %w", id, err)
+	}
+	entries, err := s.readTreeRecursive(m.Tree)
+	if err != nil {
+		return nil, err
+	}
+	res := &RevertResult{}
+	var toWrite []Entry
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		dst := filepath.Join(absRoot, filepath.FromSlash(e.Path))
+		if s.fileMatchesEntry(dst, e) {
+			res.Skipped++
+			continue
+		}
+		toWrite = append(toWrite, e)
+	}
+	if err := s.writeTreeEntries(ctx, absRoot, toWrite); err != nil {
+		return res, err
+	}
+	res.Written = len(toWrite)
+
+	ign := s.checkpointIgnore(entries)
+	deleted, err := mirrorDeleteCount(ctx, absRoot, entries, ign, s.dir)
+	res.Deleted = deleted
+	if err != nil {
+		return res, err
+	}
+	if stream != "" {
+		w := s.writerFor(stream)
+		w.mu.Lock()
+		w.cache, w.cacheHead = nil, ""
+		w.trees, w.treesHead = nil, ""
+		w.mu.Unlock()
+	}
+	return res, nil
+}
+
 // findExtraFiles returns slash-separated relative paths under root that are
 // not in keep and not ignored (excluding excludeStoreDir).
 func findExtraFiles(

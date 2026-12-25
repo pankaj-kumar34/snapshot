@@ -51,8 +51,8 @@ func TestHarnessFullLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if changed || cp3.ID != "" {
-		t.Fatal("no changes since cp2, guard should report false")
+	if changed || cp3.IsNew || cp3.ID != cp2.ID {
+		t.Fatalf("no changes since cp2, guard should report false with head ID: changed=%v cp3=%+v", changed, cp3)
 	}
 
 	// agent output review: line diff between turns

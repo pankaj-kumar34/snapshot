@@ -36,9 +36,11 @@ type Harness struct {
 
 // Checkpoint is a captured snapshot handle usable for rollback and diffs.
 type Checkpoint struct {
-	// ID is the commit hash. Empty means "nothing changed since last
-	// checkpoint" — Rollback to it targets the previous real checkpoint.
+	// ID is the commit hash. Even when nothing changed since the previous
+	// checkpoint, ID holds the current head commit (check IsNew to tell
+	// whether a new commit was created).
 	ID       string
+	IsNew    bool
 	Time     time.Time
 	Changed  int
 	Bytes    int64
@@ -88,16 +90,25 @@ func NewHarness(worktree string, opts HarnessOptions) (*Harness, error) {
 	return &Harness{store: store, stream: stream, root: worktree}, nil
 }
 
-// Checkpoint captures the current worktree state. If nothing changed since
-// the last snapshot, the returned Checkpoint has ID "" — handle it by
-// keeping the previous checkpoint as the rollback target.
+// Checkpoint captures the current worktree state. Even when nothing changed
+// since the last snapshot, Checkpoint.ID holds the current head commit and
+// IsNew is false.
 func (h *Harness) Checkpoint(ctx context.Context) (*Checkpoint, error) {
 	res, err := h.store.Snapshot(ctx, h.stream, h.root)
 	if err != nil {
 		return nil, err
 	}
+	id := res.Commit
+	isNew := id != ""
+	if !isNew {
+		id, err = h.latestID(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &Checkpoint{
-		ID:       res.Commit,
+		ID:       id,
+		IsNew:    isNew,
 		Time:     time.Now(),
 		Changed:  res.FilesChanged,
 		Bytes:    res.BytesChanged,
@@ -105,9 +116,9 @@ func (h *Harness) Checkpoint(ctx context.Context) (*Checkpoint, error) {
 	}, nil
 }
 
-// Rollback mirror-restores the whole worktree to a checkpoint. Mirror mode
-// deletes files that did not exist in the checkpoint — a true undo.
-// An empty ID restores to the most recent real snapshot.
+// Rollback incrementally mirror-restores the whole worktree to a checkpoint.
+// Unchanged files are skipped (preserving mtimes) and files absent from the
+// checkpoint are deleted. An empty ID restores to the most recent snapshot.
 func (h *Harness) Rollback(ctx context.Context, cpID string) error {
 	id := cpID
 	if id == "" {
@@ -120,7 +131,10 @@ func (h *Harness) Rollback(ctx context.Context, cpID string) error {
 			return ErrNotFound
 		}
 	}
-	return h.store.Restore(ctx, id, h.root, RestoreOpts{Mirror: true, Force: true})
+	if _, err := h.store.restoreIncremental(ctx, h.stream, id, h.root); err != nil {
+		return err
+	}
+	return nil
 }
 
 // RollbackPath undo-restores a single file or directory from a checkpoint,
@@ -149,15 +163,8 @@ func (h *Harness) ChangedSince(ctx context.Context, cpID string) (bool, *Checkpo
 	if err != nil {
 		return false, nil, err
 	}
-	// An empty cp.ID means "no new snapshot"; the worktree then equals the
-	// current head, which may still differ from the checkpoint asked about.
-	head := cp.ID
-	if head == "" {
-		if head, err = h.latestID(ctx); err != nil {
-			return false, nil, err
-		}
-	}
-	return head != "" && head != cpID, cp, nil
+	// ChangedSince returns true when the current head differs from cpID.
+	return cp.ID != "" && cp.ID != cpID, cp, nil
 }
 
 // History lists checkpoints newest-first.

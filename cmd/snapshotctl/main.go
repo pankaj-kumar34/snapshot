@@ -39,8 +39,6 @@ Inspect
   cat <id> <path>             print a file as of a snapshot
   stats                       object counts and store size
   verify                      check every object's integrity
-  git <args...>               run git plumbing against the store, e.g.
-                              snapshotctl git cat-file -p <id>
 
 Restore
   restore [-mirror] [-force] <id> <target>
@@ -72,8 +70,6 @@ func main() {
 	switch args[0] {
 	case "demo":
 		err = demo(ctx)
-	case "git":
-		err = runGit(*storeDir, args[1:])
 	default:
 		err = run(ctx, *storeDir, *stream, args)
 	}

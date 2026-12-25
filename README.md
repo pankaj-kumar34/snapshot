@@ -39,7 +39,6 @@ snapshotctl cat HEAD~1 path/to/file
 snapshotctl restore [-mirror] [-force] <id> <target>
 snapshotctl restore-path <id> <path> <target>
 snapshotctl gc [-dry-run] | prune -keep N | pack
-snapshotctl git <args...>        # raw git plumbing against the store
 ```
 
 Global flags: `-store DIR` (default `.snapshot`), `-stream NAME` (default `main`).
