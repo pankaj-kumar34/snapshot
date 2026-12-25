@@ -30,6 +30,8 @@ func (s *Store) DiffLines(ctx context.Context, a, b string, limit int) ([]LineDi
 	if err := s.checkOpen(); err != nil {
 		return nil, err
 	}
+	s.maint.RLock()
+	defer s.maint.RUnlock()
 	trees, err := s.loadDiffTrees(a, b)
 	if err != nil {
 		return nil, err

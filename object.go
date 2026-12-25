@@ -27,12 +27,6 @@ func objectPath(dir, hash string) string {
 	return filepath.Join(dir, "objects", hash[:2], hash[2:])
 }
 
-// altObjectPath resolves hash inside an alternate objects dir, which is
-// already the "objects" root (e.g. .git/objects) — no extra "objects" segment.
-func altObjectPath(altDir, hash string) string {
-	return filepath.Join(altDir, hash[:2], hash[2:])
-}
-
 func gitHash(kind objectKind, data []byte) (string, error) {
 	//nolint:gosec // Git object IDs are SHA-1 by specification.
 	h := sha1.New()
@@ -60,7 +54,7 @@ func (s *Store) writeObjectWithHash(kind objectKind, data []byte, hash string) (
 		return "", fmt.Errorf("snapshot: invalid object hash %q", hash)
 	}
 	if s.objectExists(hash) {
-		return hash, nil // dedup: already in store or an alternate
+		return hash, nil // dedup: already in store
 	}
 	dst := objectPath(s.dir, hash)
 	if err := os.MkdirAll(filepath.Dir(dst), dirPerm); err != nil {
@@ -97,58 +91,48 @@ func (s *Store) writeObjectWithHash(kind objectKind, data []byte, hash string) (
 }
 
 // readObject loads and decompresses an object, returning its payload.
-// Lookup order: loose in the store, then packfiles, then registered
-// alternates (e.g. the repository's .git/objects).
+// Lookup order: loose in the store, then packfiles.
 func (s *Store) readObject(hash string) ([]byte, error) {
-	raw, err := s.readRawObject(hash)
+	raw, compressed, err := s.readRawObject(hash)
 	if err != nil {
 		return nil, err
 	}
-	return stripObjectHeader(raw, hash)
+	return stripObjectHeader(raw, compressed, hash)
 }
 
 // readFramed returns the decompressed, git-framed ("<kind> <size>\0" + payload)
-// bytes of an object from wherever it lives (loose, packed or alternate).
+// bytes of an object from wherever it lives (loose or packed).
 func (s *Store) readFramed(hash string) ([]byte, error) {
-	raw, err := s.readRawObject(hash)
+	raw, compressed, err := s.readRawObject(hash)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > 0 && raw[0] == 0x78 { // zlib magic; packed reads are already inflated
+	if compressed {
 		return decompress(raw)
 	}
 	return raw, nil
 }
 
-// readRawObject finds an object: loose first, then packfiles, then alternates.
-// Loose/alternate data is zlib-compressed; packed data arrives inflated.
-func (s *Store) readRawObject(hash string) ([]byte, error) {
+// readRawObject finds an object: loose first, then packfiles.
+// Loose data is zlib-compressed; packed data arrives inflated.
+func (s *Store) readRawObject(hash string) (data []byte, compressed bool, err error) {
 	if len(hash) < 2 {
-		return nil, os.ErrNotExist
+		return nil, false, os.ErrNotExist
 	}
 	if data, err := os.ReadFile(objectPath(s.dir, hash)); err == nil {
-		return data, nil
+		return data, true, nil
 	}
 	if packed, perr := s.readFromPack(hash); perr == nil {
-		return packed, nil
+		return packed, false, nil
 	}
-	for _, alt := range s.altDirs {
-		if altData, aerr := os.ReadFile(altObjectPath(alt, hash)); aerr == nil {
-			return altData, nil
-		}
-	}
-	if packed, perr := s.readFromAltPack(hash); perr == nil {
-		return packed, nil
-	}
-	return nil, os.ErrNotExist
+	return nil, false, os.ErrNotExist
 }
 
-// stripObjectHeader decompresses (if needed) and removes the
+// stripObjectHeader decompresses (if compressed) and removes the
 // "<kind> <size>\0" framing, returning the raw payload.
-func stripObjectHeader(data []byte, hash string) ([]byte, error) {
-	// packed reads pass through decompressed framed bytes; loose/alt are zlib.
+func stripObjectHeader(data []byte, compressed bool, hash string) ([]byte, error) {
 	out := data
-	if len(out) > 0 && out[0] == 0x78 { // zlib magic
+	if compressed {
 		dec, err := decompress(out)
 		if err != nil {
 			return nil, err
@@ -162,8 +146,7 @@ func stripObjectHeader(data []byte, hash string) ([]byte, error) {
 	return out[i+1:], nil
 }
 
-// objectExists reports whether an object is present in the store (loose or
-// packed) or any registered alternate.
+// objectExists reports whether an object is present in the store (loose or packed).
 func (s *Store) objectExists(hash string) bool {
 	if len(hash) < 2 {
 		return false
@@ -171,15 +154,7 @@ func (s *Store) objectExists(hash string) bool {
 	if _, err := os.Stat(objectPath(s.dir, hash)); err == nil {
 		return true
 	}
-	if s.inPack(hash) {
-		return true
-	}
-	for _, alt := range s.altDirs {
-		if _, err := os.Stat(altObjectPath(alt, hash)); err == nil {
-			return true
-		}
-	}
-	return s.inAltPack(hash)
+	return s.inPack(hash)
 }
 
 // readFromPack looks up hash in all known packfiles.
@@ -208,49 +183,6 @@ func (s *Store) inPack(hash string) bool {
 		}
 	}
 	return false
-}
-
-// readFromAltPack looks up hash in packfiles under configured altDirs.
-func (s *Store) readFromAltPack(hash string) ([]byte, error) {
-	for _, p := range s.altPackReaders() {
-		if payload, err := p.readObject(hash); err == nil {
-			return payload, nil
-		}
-	}
-	return nil, os.ErrNotExist
-}
-
-// inAltPack reports whether hash is present in any alternate packfile.
-func (s *Store) inAltPack(hash string) bool {
-	for _, p := range s.altPackReaders() {
-		if _, ok := p.offsets[hash]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-// altPackReaders lazily discovers packfiles inside each configured alternate dir.
-func (s *Store) altPackReaders() []*packReader {
-	if len(s.altDirs) == 0 {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.altPacks != nil {
-		return s.altPacks
-	}
-	var all []*packReader
-	for _, alt := range s.altDirs {
-		if packs, err := loadPackReadersInDir(filepath.Join(alt, "pack")); err == nil {
-			all = append(all, packs...)
-		}
-	}
-	if all == nil {
-		all = []*packReader{} // mark as scanned
-	}
-	s.altPacks = all
-	return s.altPacks
 }
 
 // packReaders lazily discovers packfiles, refreshing after Pack runs.

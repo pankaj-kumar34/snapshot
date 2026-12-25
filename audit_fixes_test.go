@@ -2,7 +2,6 @@ package snapshot
 
 import (
 	"bytes"
-	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -52,50 +51,23 @@ func TestMissingStatCacheRecoversFromParentTree(t *testing.T) {
 	}
 }
 
-func TestRestorePathRootAndAlternates(t *testing.T) {
+func TestRestorePathRoot(t *testing.T) {
 	ctx := context.Background()
-	altDir := t.TempDir()
 	work := t.TempDir()
 	storeDir := filepath.Join(t.TempDir(), ".snapshot")
 
-	// Seed a blob only in altDir (not in storeDir).
-	altStore, err := Open(filepath.Join(t.TempDir(), ".alt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer altStore.Close()
-	data := []byte("from-alternate\n")
-	hash, err := altStore.writeObject(kindBlob, data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srcObj := objectPath(altStore.dir, hash)
-	dstObj := altObjectPath(altDir, hash)
-	if err := os.MkdirAll(filepath.Dir(dstObj), dirPerm); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(srcObj)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(dstObj, raw, filePerm); err != nil {
-		t.Fatal(err)
-	}
-
-	s, err := Open(storeDir, WithAlternates(altDir))
+	s, err := Open(storeDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 
+	data := []byte("root-restore\n")
 	writeFile(t, work, "a.txt", string(data))
 	writeFile(t, work, "x", "tiny")
 	res, err := s.Snapshot(ctx, "main", work)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if _, err := os.Stat(objectPath(storeDir, hash)); !os.IsNotExist(err) {
-		t.Fatal("blob should live only in altDir")
 	}
 
 	for _, p := range []string{"", "."} {
@@ -283,131 +255,6 @@ func TestWalkDirsFromRespectsRootIgnores(t *testing.T) {
 	}
 	if len(visited) != 0 {
 		t.Fatalf("expected node_modules to be skipped, visited %v", visited)
-	}
-}
-
-func TestAlternatesReadFromPackfile(t *testing.T) {
-	ctx := context.Background()
-	altStoreDir := filepath.Join(t.TempDir(), ".alt")
-	altStore, err := Open(altStoreDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer altStore.Close()
-
-	// Seed >= PackThreshold loose objects so Pack produces a .pack + .idx.
-	var targetHash string
-	var targetData []byte
-	for i := range PackThreshold + 5 {
-		b := []byte("alt-packed-blob-" + string(rune('a'+(i%26))) + "-" + filepath.Base(t.TempDir()))
-		h, err := altStore.writeObject(kindBlob, b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i == 0 {
-			targetHash, targetData = h, b
-		}
-	}
-	if _, err := altStore.Pack(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(objectPath(altStoreDir, targetHash)); !os.IsNotExist(err) {
-		t.Fatal("expected loose object to be removed after packing")
-	}
-
-	s, err := Open(filepath.Join(t.TempDir(), ".snapshot"), WithAlternates(filepath.Join(altStoreDir, "objects")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-
-	if !s.objectExists(targetHash) {
-		t.Fatal("expected packed alternate object to be found")
-	}
-	got, err := s.readObject(targetHash)
-	if err != nil {
-		t.Fatalf("readObject from alt pack: %v", err)
-	}
-	if string(got) != string(targetData) {
-		t.Fatalf("got %q, want %q", got, targetData)
-	}
-}
-
-func TestApplyGitDeltaAndPackDeltas(t *testing.T) {
-	base := []byte("hello world!")
-	// Delta: src=12, dst=15, copy(off=0,len=6)="hello ", insert("go "), copy(off=6,len=6)="world!"
-	var delta []byte
-	delta = append(delta, 12, 15)
-	delta = append(delta, deltaCopyFlag|0x10, 6) // copy off=0, size=6
-	delta = append(delta, 3, 'g', 'o', ' ')      // insert "go "
-	delta = append(delta, deltaCopyFlag|0x01|0x10, 6, 6)
-	got, err := applyGitDelta(base, delta)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "hello go world!" {
-		t.Fatalf("delta = %q, want %q", got, "hello go world!")
-	}
-
-	// Build a synthetic pack buffer with base + OFS_DELTA + REF_DELTA.
-	var pack bytes.Buffer
-	writeObj := func(typ byte, payload []byte, extra []byte) int64 {
-		off := int64(pack.Len())
-		sz := uint64(len(payload))
-		b := (typ << packHeaderShift) | byte(sz&packSizeLowMask)
-		sz >>= 4
-		if sz > 0 {
-			b |= packSizeContHigh
-		}
-		pack.WriteByte(b)
-		for sz > 0 {
-			nb := byte(sz & packSizeContMask)
-			sz >>= packSizeShift
-			if sz > 0 {
-				nb |= packSizeContHigh
-			}
-			pack.WriteByte(nb)
-		}
-		pack.Write(extra)
-		zw := zlib.NewWriter(&pack)
-		_, _ = zw.Write(payload)
-		_ = zw.Close()
-		return off
-	}
-	baseOff := writeObj(packObjBlob, base, nil)
-	baseHash, err := gitHash(kindBlob, base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawHash, err := decodeHex(baseHash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ofsRel := uint64(pack.Len() - int(baseOff))
-	ofsOff := writeObj(byte(packObjOfsDelta), delta, []byte{byte(ofsRel)})
-	refOff := writeObj(byte(packObjRefDelta), delta, rawHash)
-
-	ra := bytes.NewReader(pack.Bytes())
-	lookup := func(h string) (uint64, bool) {
-		if h == baseHash {
-			return uint64(baseOff), true
-		}
-		return 0, false
-	}
-	for _, tc := range []struct {
-		name string
-		off  int64
-	}{
-		{"ofs", ofsOff},
-		{"ref", refOff},
-	} {
-		k, out, err := readPackedEntry(ra, int64(pack.Len()), tc.off, lookup, 0)
-		if err != nil {
-			t.Fatalf("%s delta: %v", tc.name, err)
-		}
-		if k != packObjBlob || string(out) != "hello go world!" {
-			t.Fatalf("%s delta: got (%d, %q)", tc.name, k, out)
-		}
 	}
 }
 

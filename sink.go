@@ -254,8 +254,16 @@ func (s *Sink) verifyTreeSink(treeHash string, seen map[string]bool) error {
 			continue
 		}
 		if !seen[child] {
-			if _, err := os.Stat(objectPath(s.dir, child)); err != nil {
-				return fmt.Errorf("sink missing blob %s: %w", child, err)
+			data, err := s.readPayloadSink(child)
+			if err != nil {
+				return fmt.Errorf("sink missing or corrupt blob %s: %w", child, err)
+			}
+			want, err := gitHash(kindBlob, data)
+			if err != nil {
+				return err
+			}
+			if want != child {
+				return fmt.Errorf("sink blob %s hash mismatch (computed %s)", child, want)
 			}
 			seen[child] = true
 		}
@@ -269,7 +277,7 @@ func (s *Sink) readPayloadSink(hash string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return stripObjectHeader(data, hash)
+	return stripObjectHeader(data, true, hash)
 }
 
 // readCommitMetaSink reads commit metadata from the sink's own objects.

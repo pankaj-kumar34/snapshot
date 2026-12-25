@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 )
 
 // Durability controls how aggressively writes are synchronized to disk.
@@ -25,19 +26,18 @@ const (
 // Store is a snapshot repository rooted at a .snapshot directory.
 // A Store is safe for concurrent use across different streams.
 type Store struct {
-	dir      string // absolute path to the .snapshot directory
-	dur      Durability
-	maxFile  int64         // per-file capture limit; 0 disables
-	altDirs  []string      // alternate object dirs (e.g. .git/objects) to read from
-	packs    []*packReader // lazily loaded packfile readers
-	altPacks []*packReader // lazily loaded packfile readers for altDirs
-	lock     *flock
-	mu       sync.Mutex // guards per-stream writers map
+	dir     string // absolute path to the .snapshot directory
+	dur     Durability
+	maxFile int64         // per-file capture limit; 0 disables
+	packs   []*packReader // lazily loaded packfile readers
+	lock    *flock
+	mu      sync.Mutex // guards per-stream writers map
 	// maint orders destructive maintenance (GC, Prune) against snapshots:
 	// Snapshot holds it shared, GC/Prune exclusively, so a sweep can never
 	// delete blobs written by a snapshot that has not published its ref yet.
-	maint   sync.RWMutex
-	writers map[string]*streamWriter
+	maint     sync.RWMutex
+	restoring atomic.Int32 // >0 while Restore/Revert mutates a worktree
+	writers   map[string]*streamWriter
 	closed  bool
 	evOnce  sync.Once
 	evCh    chan Event
@@ -72,7 +72,7 @@ func Open(dir string, opts ...Option) (*Store, error) {
 	}
 	return &Store{
 		dir: abs, dur: cfg.Durability, maxFile: cfg.MaxFileSize,
-		altDirs: cfg.AltDirs, lock: fl, writers: map[string]*streamWriter{},
+		lock: fl, writers: map[string]*streamWriter{},
 	}, nil
 }
 
@@ -101,18 +101,17 @@ func (s *Store) Close() error {
 		w.drained = true
 		w.mu.Unlock()
 	}
+	// Wait for any in-flight maintenance or read operations to finish before
+	// closing packfile descriptors and releasing the cross-process lock.
+	s.maint.Lock()
 	s.mu.Lock()
 	packs := s.packs
-	altPacks := s.altPacks
 	s.packs = nil
-	s.altPacks = nil
 	s.mu.Unlock()
 	for _, p := range packs {
 		p.close()
 	}
-	for _, p := range altPacks {
-		p.close()
-	}
+	s.maint.Unlock()
 	return s.lock.release()
 }
 
@@ -138,7 +137,6 @@ type config struct {
 	Durability  Durability
 	NonBlocking bool // TryLock instead of blocking flock
 	MaxFileSize int64
-	AltDirs     []string // extra object directories to read from
 }
 
 func defaultConfig() *config {
@@ -157,39 +155,6 @@ func WithNonBlockingLock() Option { return func(c *config) error { c.NonBlocking
 // WithMaxFileSize sets the maximum file size captured in snapshots.
 // Files larger than this are skipped. 0 disables the limit.
 func WithMaxFileSize(n int64) Option { return func(c *config) error { c.MaxFileSize = n; return nil } }
-
-// WithAlternates enables reading objects from the repository's .git/objects
-// directory when present (auto-detected relative to the store's parent dir),
-// deduplicating blobs that are already committed in git. Writes always go to
-// the snapshot store, so snapshots stay durable even if git objects are
-// later pruned.
-func WithAlternates(gitObjectsDir string) Option {
-	return func(c *config) error {
-		if gitObjectsDir == "" {
-			return nil
-		}
-		c.AltDirs = append(c.AltDirs, gitObjectsDir)
-		return nil
-	}
-}
-
-// WithExtraObjectDirs registers additional read-only object directories
-// (git alternates style).
-func WithExtraObjectDirs(dirs ...string) Option {
-	return func(c *config) error {
-		c.AltDirs = append(c.AltDirs, dirs...)
-		return nil
-	}
-}
-
-// autoAlternateDir returns "<store>/../.git/objects" if it exists.
-func autoAlternateDir(storeDir string) string {
-	cand := filepath.Join(filepath.Dir(storeDir), ".git", "objects")
-	if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
-		return cand
-	}
-	return ""
-}
 
 // ensureGitHead writes a HEAD file when missing. Git plumbing only accepts a
 // directory that has one, so this makes `git --git-dir <store> ...` work.

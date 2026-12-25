@@ -75,7 +75,7 @@ func TestRacyCleanIsRehashed(t *testing.T) {
 
 	// A file younger than the stamp is racy: it must be re-read even though its
 	// size, mode, mtime, ctime and inode are all unchanged.
-	entries, _, err := scanRoot(work, 0, loadIgnore(work))
+	entries, _, err := scanRoot(work, 0, loadIgnore(work), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestRacyEntriesSettle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	entries, _, err := scanRoot(work, 0, loadIgnore(work))
+	entries, _, err := scanRoot(work, 0, loadIgnore(work), "")
 	if err != nil {
 		t.Fatal(err)
 	}

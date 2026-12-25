@@ -27,6 +27,8 @@ func (s *Store) Log(ctx context.Context, stream string, limit int) ([]LogEntry, 
 	if err := s.checkOpen(); err != nil {
 		return nil, err
 	}
+	s.maint.RLock()
+	defer s.maint.RUnlock()
 	head, err := readRef(s.dir, stream)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -77,6 +79,8 @@ func (s *Store) Diff(_ context.Context, a, b string) ([]DiffEntry, error) {
 	if err := s.checkOpen(); err != nil {
 		return nil, err
 	}
+	s.maint.RLock()
+	defer s.maint.RUnlock()
 	ma, err := s.readCommitMetaStore(a)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: resolve %s: %w", a, err)
@@ -132,6 +136,10 @@ func (s *Store) Restore(ctx context.Context, id, target string, opts RestoreOpts
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
+	s.maint.RLock()
+	defer s.maint.RUnlock()
+	s.restoring.Add(1)
+	defer s.restoring.Add(-1)
 	absTarget, err := filepath.Abs(target)
 	if err != nil {
 		return fmt.Errorf("snapshot: resolve target: %w", err)
@@ -154,7 +162,8 @@ func (s *Store) Restore(ctx context.Context, id, target string, opts RestoreOpts
 		return err
 	}
 	if opts.Mirror {
-		return mirrorDelete(ctx, absTarget, entries)
+		ign := s.checkpointIgnore(entries)
+		return mirrorDelete(ctx, absTarget, entries, ign, s.dir)
 	}
 	return nil
 }
@@ -181,6 +190,60 @@ func prepareRestoreTarget(absTarget string, opts RestoreOpts) error {
 	return nil
 }
 
+// checkpointIgnore builds an ignoreMatcher from the checkpoint's .gitignore
+// blob (if any) plus built-in ignores, so mirror deletion ignores only what
+// the target checkpoint ignores — not files added by the agent afterward.
+func (s *Store) checkpointIgnore(entries []Entry) *ignoreMatcher {
+	for _, e := range entries {
+		if e.Path == ".gitignore" && e.Mode != modeSymlink {
+			if data, err := s.readObject(e.Hash); err == nil {
+				return newIgnoreMatcher(strings.Split(string(data), "\n"))
+			}
+		}
+	}
+	return newIgnoreMatcher(nil)
+}
+
+// ensureParentDirsSafe creates every parent directory component of relPath
+// under absTarget, refusing symlink escapes and replacing blocking regular
+// files with directories.
+func ensureParentDirsSafe(absTarget, relPath string) error {
+	dir := filepath.Dir(filepath.FromSlash(relPath))
+	if dir == "." || dir == "" {
+		return nil
+	}
+	cur := absTarget
+	for part := range strings.SplitSeq(filepath.ToSlash(dir), "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			return fmt.Errorf("snapshot: path escapes target: %s", relPath)
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		switch {
+		case os.IsNotExist(err):
+			if err := os.Mkdir(cur, dirPerm); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case fi.Mode()&os.ModeSymlink != 0:
+			return fmt.Errorf("snapshot: refusing to traverse symlink directory %s", cur)
+		case !fi.IsDir():
+			// File where a directory is needed in the checkpoint.
+			if err := os.Remove(cur); err != nil {
+				return err
+			}
+			if err := os.Mkdir(cur, dirPerm); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // writeTreeEntries materializes snapshot entries under absTarget.
 func (s *Store) writeTreeEntries(ctx context.Context, absTarget string, entries []Entry) error {
 	for _, e := range entries {
@@ -191,12 +254,18 @@ func (s *Store) writeTreeEntries(ctx context.Context, absTarget string, entries 
 		if err := validateInside(absTarget, dst); err != nil {
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), dirPerm); err != nil {
+		if err := ensureParentDirsSafe(absTarget, e.Path); err != nil {
 			return err
 		}
 		data, err := s.readObject(e.Hash)
 		if err != nil {
 			return fmt.Errorf("snapshot: read blob %s: %w", e.Hash, err)
+		}
+		// Handle directory -> file/symlink collision.
+		if fi, lerr := os.Lstat(dst); lerr == nil && fi.IsDir() {
+			if err := os.RemoveAll(dst); err != nil {
+				return err
+			}
 		}
 		if e.Mode == modeSymlink {
 			_ = os.Remove(dst)
@@ -212,7 +281,8 @@ func (s *Store) writeTreeEntries(ctx context.Context, absTarget string, entries 
 	return nil
 }
 
-// writeRegular writes a regular file with the entry's git mode.
+// writeRegular writes a regular file atomically (temp + rename) with the
+// entry's git mode.
 func writeRegular(dst, mode string, data []byte) error {
 	perm := os.FileMode(filePerm)
 	if mode == modeExecutable {
@@ -223,17 +293,44 @@ func writeRegular(dst, mode string, data []byte) error {
 			return err
 		}
 	}
-	if err := os.WriteFile(dst, data, perm); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".snapshot-restore-*")
+	if err != nil {
 		return err
 	}
-	return os.Chmod(dst, perm)
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, dst)
 }
 
 // RestorePath materializes a single file or directory from a snapshot into
-// target. Useful for "undo just what the agent broke".
+// target. Single files preserve their relative path; directory contents are
+// re-rooted under target. Mirror mode is only allowed when path is root.
 func (s *Store) RestorePath(ctx context.Context, id, path, target string, opts RestoreOpts) error {
 	if err := s.checkOpen(); err != nil {
 		return err
+	}
+	s.maint.RLock()
+	defer s.maint.RUnlock()
+	s.restoring.Add(1)
+	defer s.restoring.Add(-1)
+
+	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(path)))
+	rootMatch := path == "" || clean == "."
+	if opts.Mirror && !rootMatch {
+		return errors.New("snapshot: RestoreOpts.Mirror is not supported on a sub-path (use Restore for full mirror)")
+	}
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Errorf("snapshot: path escapes target: %s", path)
 	}
 	m, err := s.readCommitMetaStore(id)
 	if err != nil {
@@ -243,12 +340,11 @@ func (s *Store) RestorePath(ctx context.Context, id, path, target string, opts R
 	if err != nil {
 		return err
 	}
-	rootMatch := path == "." || path == ""
-	prefix := strings.TrimSuffix(path, "/") + "/"
+	prefix := strings.TrimSuffix(clean, "/") + "/"
 	var sel []Entry
 	for _, e := range all {
 		inDir := !rootMatch && len(e.Path) > len(prefix) && e.Path[:len(prefix)] == prefix
-		if rootMatch || e.Path == path || inDir {
+		if rootMatch || e.Path == clean || inDir {
 			// single file: preserve its FULL path under target so
 			// restoring into the worktree overwrites in place; directory
 			// contents are re-rooted under the target
@@ -281,7 +377,8 @@ func (s *Store) restoreEntries(ctx context.Context, entries []Entry, target stri
 		return err
 	}
 	if opts.Mirror {
-		return mirrorDelete(ctx, absTarget, entries)
+		ign := s.checkpointIgnore(entries)
+		return mirrorDelete(ctx, absTarget, entries, ign, s.dir)
 	}
 	return nil
 }
@@ -289,14 +386,18 @@ func (s *Store) restoreEntries(ctx context.Context, entries []Entry, target stri
 // mirrorDelete removes files (and now-empty dirs) in root not present in the snapshot.
 // It checks ctx on every entry so a cancelled restore stops walking instead of
 // scanning the whole worktree to the end.
-func mirrorDelete(ctx context.Context, root string, entries []Entry) error {
+func mirrorDelete(ctx context.Context, root string, entries []Entry, ign *ignoreMatcher, excludeStoreDir string) error {
 	keep := map[string]bool{}
 	for _, e := range entries {
 		keep[e.Path] = true
 	}
-	// Never delete the snapshot store itself (it lives under root when
-	// Harness uses <worktree>/.snapshot).
-	ign := loadIgnore(root)
+	resolvedStore := ""
+	if excludeStoreDir != "" {
+		resolvedStore = resolveExisting(excludeStoreDir)
+	}
+	if ign == nil {
+		ign = newIgnoreMatcher(nil)
+	}
 	var dirs []string
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -304,6 +405,12 @@ func mirrorDelete(ctx context.Context, root string, entries []Entry) error {
 		}
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
+		}
+		if resolvedStore != "" && d.IsDir() {
+			if resolved := resolveExisting(path); resolved == resolvedStore ||
+				strings.HasPrefix(resolved, resolvedStore+string(filepath.Separator)) {
+				return filepath.SkipDir
+			}
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {

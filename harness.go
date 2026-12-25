@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -56,9 +57,6 @@ type HarnessOptions struct {
 	NonBlocking bool
 	// MaxFileSize per-file capture limit (0 = default 10MB, <0 = unlimited).
 	MaxFileSize int64
-	// UseGitAlternates reads blobs already committed in <worktree>/.git/objects
-	// instead of storing duplicates. Writes still go to the snapshot store.
-	UseGitAlternates bool
 }
 
 // NewHarness opens a store inside worktree and returns a ready Harness.
@@ -69,7 +67,7 @@ func NewHarness(worktree string, opts HarnessOptions) (*Harness, error) {
 	}
 	storeDir := opts.StoreDir
 	if storeDir == "" {
-		storeDir = worktree + "/.snapshot"
+		storeDir = filepath.Join(worktree, ".snapshot")
 	}
 	var o []Option
 	if opts.Durability != 0 {
@@ -82,11 +80,6 @@ func NewHarness(worktree string, opts HarnessOptions) (*Harness, error) {
 		o = append(o, WithMaxFileSize(0))
 	} else if opts.MaxFileSize > 0 {
 		o = append(o, WithMaxFileSize(opts.MaxFileSize))
-	}
-	if opts.UseGitAlternates {
-		if alt := autoAlternateDir(storeDir); alt != "" {
-			o = append(o, WithAlternates(alt))
-		}
 	}
 	store, err := Open(storeDir, o...)
 	if err != nil {
@@ -197,6 +190,17 @@ func (h *Harness) StartWatch(ctx context.Context, opts WatchOpts) {
 // Prune trims history (see RetentionPolicy for the ancestry caveat).
 func (h *Harness) Prune(ctx context.Context, policy RetentionPolicy) (*PruneResult, error) {
 	return h.store.Prune(ctx, policy)
+}
+
+// Fork creates a new stream branching from cpID (for chat branching).
+func (h *Harness) Fork(ctx context.Context, cpID, newStream string) error {
+	return h.store.Fork(ctx, cpID, newStream)
+}
+
+// DeleteStream removes the harness stream so GC can reclaim unreferenced
+// objects without changing surviving checkpoint IDs.
+func (h *Harness) DeleteStream() error {
+	return h.store.DeleteStream(h.stream)
 }
 
 // Verify checks store integrity.

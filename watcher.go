@@ -60,6 +60,9 @@ type WatchOpts struct {
 // changes. It emits events and blocks until ctx is canceled. Unlike
 // polling watchers there is NO idle periodic scan: a quiet tree costs zero.
 func (s *Store) Watch(ctx context.Context, stream, root string, opts WatchOpts) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
 	if opts.Debounce <= 0 {
 		opts.Debounce = defaultDebounce
 	}
@@ -117,8 +120,14 @@ func (s *Store) handleEvent(
 			s.emit(Event{Kind: EventWatcherError, Stream: stream, Err: err})
 		}
 	}
-	if ev.Name != "" && st.ign.Match(relSlash(root, ev.Name), isDir(ev.Name)) {
-		return
+	if s.restoring.Load() > 0 {
+		return // suppress watcher churn while Restore/Revert mutates the worktree
+	}
+	if ev.Name != "" {
+		dir := isDir(ev.Name)
+		if st.ign.Match(relSlash(root, ev.Name), dir || ev.Op&fsnotify.Remove != 0) {
+			return
+		}
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -164,7 +173,9 @@ func (s *Store) watchLoop(
 			}()
 			res, err := s.Snapshot(ctx, stream, root)
 			if err != nil {
-				s.emit(Event{Kind: EventSnapshotFailed, Stream: stream, Err: err})
+				if ctx.Err() == nil {
+					s.emit(Event{Kind: EventSnapshotFailed, Stream: stream, Err: err})
+				}
 				return
 			}
 			if res.Commit == "" {

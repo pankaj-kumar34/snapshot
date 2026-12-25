@@ -120,20 +120,58 @@ n, err := store.Verify(ctx)          // re-hash every reachable object
 res, err := store.GC(ctx, snapshot.GCOptions{DryRun: true})
 ```
 
-## API surface
+### Multi-folder workspaces (agent-first API)
+
+```go
+store, _ := snapshot.Open(filepath.Join(appDataDir, "snapshots"))
+defer store.Close()
+
+roots := map[string]string{
+    "frontend": "/path/to/frontend",
+    "backend":  "/path/to/backend",
+}
+
+// One atomic checkpoint ID across all folders (always valid; check Changed)
+res, _ := store.SnapshotRoots(ctx, "chat-1", roots)
+
+// Read-only preview before reverting
+preview, _ := store.PreviewRevert(ctx, res.Commit, roots)
+
+// Incremental revert (only touches changed files; returns RedoID for undo)
+rev, _ := store.RevertRoots(ctx, res.Commit, roots, snapshot.RevertOpts{
+    SaveCurrent: true,
+    Stream:      "chat-1",
+})
+
+// Undo a single file or directory while preserving its relative path
+_ = store.RevertPath(ctx, res.Commit, "backend", "internal/api", roots)
+
+// Branch a chat from an old checkpoint, or delete an old chat stream
+_ = store.Fork(ctx, res.Commit, "chat-1-branch")
+_ = store.DeleteStream("chat-1") // GC reclaims orphans; surviving IDs never change
+```
+
+### API surface
 
 | Call | Purpose |
 |---|---|
 | `Open(dir, opts...)` | Open/create a store (flock-protected, `WithNonBlockingLock`, `WithDurability`, `WithMaxFileSize`) |
-| `Snapshot(ctx, stream, root)` | Incremental checkpoint; no-op returns `Commit: ""` |
+| `Snapshot(ctx, stream, root)` | Incremental single-folder checkpoint; no-op returns `Commit: ""` |
+| `SnapshotRoots(ctx, stream, roots)` | Atomic multi-folder checkpoint; always returns valid `Commit` with `Changed bool` |
+| `PreviewRevert(ctx, id, roots)` | Read-only diff showing what `RevertRoots` would restore/overwrite/delete |
+| `RevertRoots(ctx, id, roots, opts)` | Incremental revert across folders (skips unchanged files, optional `RedoID`) |
+| `RevertPath(ctx, id, folderID, relPath, roots)` | Single file/directory revert preserving relative path |
+| `Fork(ctx, fromID, newStream)` | Branch a new stream from an existing checkpoint |
+| `DeleteStream(stream)` | Delete a stream ref and cache so `GC` reclaims orphans without rewriting IDs |
 | `Log(ctx, stream, limit)` | History, newest first |
 | `Diff(ctx, a, b)` | Path-level A/M/D between any two snapshots |
-| `Restore(ctx, id, target, opts)` | Full-tree restore (merge or mirror) |
-| `RestorePath(ctx, id, path, target, opts)` | Single file/directory restore |
-| `Watch(ctx, stream, root, opts)` | Event-driven watcher (optional) |
+| `Restore(ctx, id, target, opts)` | Full-tree restore (merge or mirror; atomic writes, file↔dir safe) |
+| `RestorePath(ctx, id, path, target, opts)` | Single file/directory restore (re-roots directory contents; `Mirror` disallowed on sub-paths) |
+| `Watch(ctx, stream, root, opts)` | Event-driven watcher (optional; suppressed during restores) |
 | `Events()` | Commit/failed/watcher-error channel |
-| `NewSession(worktree)` | Bundled stream handle || `Verify(ctx)` | Integrity scrub |
-| `GC(ctx, opts)` | Sweep unreachable objects (never rewrites ancestry) |
+| `NewSession(worktree)` | Bundled stream handle |
+| `Verify(ctx)` | Integrity scrub |
+| `GC(ctx, opts)` | Sweep unreachable objects and stale `.tmp-*` files (never rewrites ancestry) |
 | `Prune(ctx, policy)` | Opt-in history truncation (rewrites ancestry; `Mapping` translates IDs) |
 | `DiffLines(ctx, a, b, limit)` | Line-level unified diff between snapshots |
 

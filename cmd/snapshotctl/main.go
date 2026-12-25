@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -404,9 +405,14 @@ func resolve(ctx context.Context, s *snapshot.Store, stream, ref string) (string
 	if rest, ok := strings.CutPrefix(ref, "HEAD"); ok {
 		n := 0
 		if rest != "" {
-			if _, err := fmt.Sscanf(rest, "~%d", &n); err != nil {
+			if !strings.HasPrefix(rest, "~") {
 				return "", fmt.Errorf("bad ref %q", ref)
 			}
+			parsed, perr := strconv.Atoi(rest[1:])
+			if perr != nil || parsed < 0 {
+				return "", fmt.Errorf("bad ref %q", ref)
+			}
+			n = parsed
 		}
 		if n < 0 || n >= len(es) {
 			return "", fmt.Errorf("%s: only %d snapshots in stream %s", ref, len(es), stream)

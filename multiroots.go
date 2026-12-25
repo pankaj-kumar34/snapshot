@@ -1,0 +1,638 @@
+package snapshot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// RevertOpts controls incremental RevertRoots behavior.
+type RevertOpts struct {
+	// SaveCurrent takes a safety checkpoint of the current roots before
+	// reverting so the user can undo the revert via RevertResult.RedoID.
+	SaveCurrent bool
+	// Stream names the stream on which the safety checkpoint is saved when
+	// SaveCurrent is true.
+	Stream string
+}
+
+// RevertResult summarizes an incremental revert.
+type RevertResult struct {
+	// RedoID is the safety checkpoint captured before reverting (empty when
+	// SaveCurrent was false).
+	RedoID string
+	// Written is the number of files/symlinks created or updated.
+	Written int
+	// Deleted is the number of extra files removed.
+	Deleted int
+	// Skipped is the number of unchanged files left untouched (mtimes preserved).
+	Skipped int
+}
+
+// validateFolderID ensures a virtual root folder key is a single clean segment.
+func validateFolderID(id string) error {
+	if id == "" || id == "." || id == ".." {
+		return fmt.Errorf("snapshot: invalid folder id %q", id)
+	}
+	if strings.ContainsAny(id, `/\`+"\x00") {
+		return fmt.Errorf("snapshot: invalid folder id %q", id)
+	}
+	return nil
+}
+
+// resolveRoots validates and absolutizes all folder roots.
+func resolveRoots(roots map[string]string) (map[string]string, []string, error) {
+	if len(roots) == 0 {
+		return nil, nil, errors.New("snapshot: empty roots map")
+	}
+	abs := make(map[string]string, len(roots))
+	ids := make([]string, 0, len(roots))
+	for id, root := range roots {
+		if err := validateFolderID(id); err != nil {
+			return nil, nil, err
+		}
+		ar, err := resolveRoot(root)
+		if err != nil {
+			return nil, nil, err
+		}
+		abs[id] = ar
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return abs, ids, nil
+}
+
+// SnapshotRoots captures multiple workspace folders atomically as a single
+// commit using a virtual root tree (<folderID>/<relPath>).
+// Unlike Snapshot, when nothing changed it still returns the current head
+// commit ID in Commit with Changed: false.
+func (s *Store) SnapshotRoots(ctx context.Context, stream string, roots map[string]string) (*SnapshotResult, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	absRoots, ids, err := resolveRoots(roots)
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+
+	s.maint.RLock()
+	defer s.maint.RUnlock()
+	w := s.writerFor(stream)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	oldEntries, cache, head, err := s.loadEntriesFor(w, stream)
+	if err != nil {
+		return nil, err
+	}
+	stamp := loadStamp(s.dir, stream)
+
+	var allEntries []Entry
+	var totalSkipped int
+	for _, id := range ids {
+		ign := loadIgnore(absRoots[id])
+		entries, skipped, err := scanRoot(absRoots[id], s.maxFileSize(), ign, s.dir)
+		if err != nil {
+			return nil, fmt.Errorf("snapshot: scan folder %s: %w", id, err)
+		}
+		totalSkipped += skipped
+		for i := range entries {
+			entries[i].Path = id + "/" + entries[i].Path
+		}
+		allEntries = append(allEntries, entries...)
+	}
+	sortEntries(allEntries)
+
+	changed, err := s.captureChangedRoots(ctx, absRoots, oldEntries, allEntries, stamp)
+	if err != nil {
+		return nil, err
+	}
+	allEntries = dropVanished(allEntries)
+
+	if len(changed) == 0 && len(oldEntries) == len(allEntries) {
+		cache.replace(allEntries)
+		//nolint:errcheck // best-effort cache save
+		cache.saveIfDirty(s.dir, stream)
+		advanceStamp(s.dir, stream, stamp, start.UnixNano(), cache.entries)
+		w.cache, w.cacheHead = cache, head
+		tree := ""
+		if head != "" {
+			if m, merr := s.readCommitMetaStore(head); merr == nil {
+				tree = m.Tree
+			}
+		}
+		return &SnapshotResult{
+			Commit:   head,
+			Tree:     tree,
+			Parent:   head,
+			Changed:  false,
+			Skipped:  totalSkipped,
+			Duration: time.Since(start),
+		}, nil
+	}
+
+	res, err := s.commitSnapshot(w, stream, oldEntries, allEntries, changed, totalSkipped, cache, start)
+	if err != nil {
+		w.cache, w.cacheHead = nil, ""
+		w.trees, w.treesHead = nil, ""
+		return nil, err
+	}
+	advanceStamp(s.dir, stream, stamp, start.UnixNano(), cache.entries)
+	w.cache, w.cacheHead = cache, res.Commit
+	return res, nil
+}
+
+// captureChangedRoots is captureChanged for virtual-root paths (<folderID>/<relPath>).
+func (s *Store) captureChangedRoots(
+	ctx context.Context, absRoots map[string]string, old, cur []Entry, stamp int64,
+) (map[string]struct{}, error) {
+	oldByPath := make(map[string]Entry, len(old))
+	for _, e := range old {
+		oldByPath[e.Path] = e
+	}
+	changed := map[string]struct{}{}
+	for i := range cur {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		e := &cur[i]
+		o, existed := oldByPath[e.Path]
+		if reuseOrCapture(e, &o, existed, changed, stamp) {
+			continue
+		}
+		folderID, relPath, ok := strings.Cut(e.Path, "/")
+		if !ok {
+			continue
+		}
+		root, rok := absRoots[folderID]
+		if !rok {
+			continue
+		}
+		local := *e
+		local.Path = relPath
+		if err := s.readEntry(root, &local); err != nil {
+			return nil, err
+		}
+		local.Path = e.Path
+		*e = local
+		if e.Hash == "" {
+			if existed {
+				changed[e.Path] = struct{}{}
+			}
+			continue
+		}
+		if !existed || o.Hash != e.Hash || o.Mode != e.Mode {
+			changed[e.Path] = struct{}{}
+		}
+	}
+	markDeletions(old, cur, changed)
+	return changed, nil
+}
+
+// splitVirtualEntries groups virtual-root entries by folderID.
+func splitVirtualEntries(entries []Entry) map[string][]Entry {
+	out := map[string][]Entry{}
+	for _, e := range entries {
+		id, rel, ok := strings.Cut(e.Path, "/")
+		if !ok {
+			continue
+		}
+		cp := e
+		cp.Path = rel
+		out[id] = append(out[id], cp)
+	}
+	return out
+}
+
+// fileMatchesEntry reports whether the file/symlink currently at dst matches
+// entry e in both type/mode and content hash (without modifying disk).
+func (s *Store) fileMatchesEntry(dst string, e Entry) bool {
+	fi, err := os.Lstat(dst)
+	if err != nil {
+		return false
+	}
+	if e.Mode == modeSymlink {
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return false
+		}
+		target, err := os.Readlink(dst)
+		if err != nil {
+			return false
+		}
+		h, err := gitHash(kindBlob, []byte(target))
+		return err == nil && h == e.Hash
+	}
+	if !fi.Mode().IsRegular() {
+		return false
+	}
+	wantExec := e.Mode == modeExecutable
+	gotExec := fi.Mode()&0o111 != 0
+	if wantExec != gotExec {
+		return false
+	}
+	f, err := openNoFollow(dst)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return false
+	}
+	h, err := gitHash(kindBlob, data)
+	return err == nil && h == e.Hash
+}
+
+// PreviewRevert returns a read-only diff showing what RevertRoots would change
+// to bring roots back to commit id.
+// State meanings: "A" = restore/create, "M" = overwrite, "D" = delete.
+// Folders not present in the checkpoint are left untouched and omitted.
+func (s *Store) PreviewRevert(ctx context.Context, id string, roots map[string]string) ([]DiffEntry, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	absRoots, _, err := resolveRoots(roots)
+	if err != nil {
+		return nil, err
+	}
+	s.maint.RLock()
+	defer s.maint.RUnlock()
+
+	m, err := s.readCommitMetaStore(id)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: resolve %s: %w", id, err)
+	}
+	all, err := s.readTreeRecursive(m.Tree)
+	if err != nil {
+		return nil, err
+	}
+	byFolder := splitVirtualEntries(all)
+
+	var out []DiffEntry
+	for folderID, targetEntries := range byFolder {
+		absRoot, ok := absRoots[folderID]
+		if !ok {
+			continue
+		}
+		if s.insideStore(absRoot) {
+			return nil, errors.New("snapshot: refusing to preview inside the store itself")
+		}
+		keep := make(map[string]Entry, len(targetEntries))
+		for _, e := range targetEntries {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			keep[e.Path] = e
+			dst := filepath.Join(absRoot, filepath.FromSlash(e.Path))
+			fi, lerr := os.Lstat(dst)
+			if os.IsNotExist(lerr) {
+				out = append(out, DiffEntry{Path: folderID + "/" + e.Path, State: "A"})
+				continue
+			}
+			if lerr != nil || fi.IsDir() || !s.fileMatchesEntry(dst, e) {
+				out = append(out, DiffEntry{Path: folderID + "/" + e.Path, State: "M"})
+			}
+		}
+		ign := s.checkpointIgnore(targetEntries)
+		extras, err := findExtraFiles(ctx, absRoot, keep, ign, s.dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, rel := range extras {
+			out = append(out, DiffEntry{Path: folderID + "/" + rel, State: "D"})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+// RevertRoots incrementally restores every folder present in both commit id and
+// roots. Unchanged files are skipped (preserving mtimes so IDEs/dev servers
+// don't rebuild). Folders added after commit id are never deleted.
+func (s *Store) RevertRoots(
+	ctx context.Context, id string, roots map[string]string, opts RevertOpts,
+) (*RevertResult, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	absRoots, _, err := resolveRoots(roots)
+	if err != nil {
+		return nil, err
+	}
+	for _, absRoot := range absRoots {
+		if s.insideStore(absRoot) {
+			return nil, errors.New("snapshot: refusing to restore into the store itself")
+		}
+	}
+
+	res := &RevertResult{}
+	if opts.SaveCurrent && opts.Stream != "" {
+		safety, err := s.SnapshotRoots(ctx, opts.Stream, absRoots)
+		if err != nil {
+			return nil, fmt.Errorf("snapshot: safety checkpoint before revert: %w", err)
+		}
+		res.RedoID = safety.Commit
+	}
+
+	s.maint.RLock()
+	defer s.maint.RUnlock()
+	s.restoring.Add(1)
+	defer s.restoring.Add(-1)
+
+	m, err := s.readCommitMetaStore(id)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: resolve %s: %w", id, err)
+	}
+	all, err := s.readTreeRecursive(m.Tree)
+	if err != nil {
+		return nil, err
+	}
+	byFolder := splitVirtualEntries(all)
+
+	folderIDs := make([]string, 0, len(byFolder))
+	for fid := range byFolder {
+		folderIDs = append(folderIDs, fid)
+	}
+	sort.Strings(folderIDs)
+
+	for _, fid := range folderIDs {
+		absRoot, ok := absRoots[fid]
+		if !ok {
+			continue
+		}
+		entries := byFolder[fid]
+		var toWrite []Entry
+		for _, e := range entries {
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			dst := filepath.Join(absRoot, filepath.FromSlash(e.Path))
+			if s.fileMatchesEntry(dst, e) {
+				res.Skipped++
+				continue
+			}
+			toWrite = append(toWrite, e)
+		}
+		if err := s.writeTreeEntries(ctx, absRoot, toWrite); err != nil {
+			return res, err
+		}
+		res.Written += len(toWrite)
+
+		ign := s.checkpointIgnore(entries)
+		deleted, err := mirrorDeleteCount(ctx, absRoot, entries, ign, s.dir)
+		res.Deleted += deleted
+		if err != nil {
+			return res, err
+		}
+	}
+
+	// Invalidate in-memory stat cache for opts.Stream so the next SnapshotRoots
+	// sees the reverted file stats cleanly.
+	if opts.Stream != "" {
+		w := s.writerFor(opts.Stream)
+		w.mu.Lock()
+		w.cache, w.cacheHead = nil, ""
+		w.trees, w.treesHead = nil, ""
+		w.mu.Unlock()
+	}
+	return res, nil
+}
+
+// RevertPath restores a single file or directory from a virtual-root commit
+// while preserving its full relative path under the folder root.
+// It never deletes files outside relPath.
+func (s *Store) RevertPath(
+	ctx context.Context, id, folderID, relPath string, roots map[string]string,
+) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	if err := validateFolderID(folderID); err != nil {
+		return err
+	}
+	root, ok := roots[folderID]
+	if !ok {
+		return fmt.Errorf("snapshot: folder %q not in roots", folderID)
+	}
+	absRoot, err := resolveRoot(root)
+	if err != nil {
+		return err
+	}
+	if s.insideStore(absRoot) {
+		return errors.New("snapshot: refusing to restore into the store itself")
+	}
+	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(relPath)))
+	rootMatch := relPath == "" || clean == "."
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Errorf("snapshot: path escapes target: %s", relPath)
+	}
+
+	s.maint.RLock()
+	defer s.maint.RUnlock()
+	s.restoring.Add(1)
+	defer s.restoring.Add(-1)
+
+	m, err := s.readCommitMetaStore(id)
+	if err != nil {
+		return fmt.Errorf("snapshot: resolve %s: %w", id, err)
+	}
+	all, err := s.readTreeRecursive(m.Tree)
+	if err != nil {
+		return err
+	}
+	byFolder := splitVirtualEntries(all)
+	entries, ok := byFolder[folderID]
+	if !ok {
+		return fmt.Errorf("snapshot: folder %q not in snapshot %s", folderID, id)
+	}
+	prefix := strings.TrimSuffix(clean, "/") + "/"
+	var sel []Entry
+	for _, e := range entries {
+		inDir := !rootMatch && strings.HasPrefix(e.Path, prefix)
+		if rootMatch || e.Path == clean || inDir {
+			// Always preserve the full relative path under absRoot.
+			sel = append(sel, e)
+		}
+	}
+	if len(sel) == 0 {
+		return fmt.Errorf("snapshot: path %q not in folder %q of snapshot %s", relPath, folderID, id)
+	}
+	return s.writeTreeEntries(ctx, absRoot, sel)
+}
+
+// Fork creates a new stream pointing to commit fromID (for chat branching).
+// Fails if newStream already exists.
+func (s *Store) Fork(_ context.Context, fromID, newStream string) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	if err := validateStreamName(newStream); err != nil {
+		return err
+	}
+	s.maint.Lock()
+	defer s.maint.Unlock()
+
+	if _, err := s.readCommitMetaStore(fromID); err != nil {
+		return fmt.Errorf("snapshot: fork source %s: %w", fromID, err)
+	}
+	if _, err := readRef(s.dir, newStream); err == nil {
+		return fmt.Errorf("snapshot: stream %q already exists", newStream)
+	}
+	return writeRefDur(s.dir, newStream, fromID, s.dur)
+}
+
+// DeleteStream removes a stream's ref and cache files so the next GC reclaims
+// objects reachable only from that stream. Surviving checkpoint IDs never change.
+func (s *Store) DeleteStream(stream string) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	if err := validateStreamName(stream); err != nil {
+		return err
+	}
+	s.maint.Lock()
+	defer s.maint.Unlock()
+
+	removed := false
+	if err := os.Remove(refPath(s.dir, stream)); err == nil {
+		removed = true
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	_ = os.Remove(cachePath(s.dir, stream))
+	_ = os.Remove(stampPath(s.dir, stream))
+
+	s.mu.Lock()
+	delete(s.writers, stream)
+	s.mu.Unlock()
+
+	if !removed {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// findExtraFiles returns slash-separated relative paths under root that are
+// not in keep and not ignored (excluding excludeStoreDir).
+func findExtraFiles(
+	ctx context.Context, root string, keep map[string]Entry, ign *ignoreMatcher, excludeStoreDir string,
+) ([]string, error) {
+	resolvedStore := ""
+	if excludeStoreDir != "" {
+		resolvedStore = resolveExisting(excludeStoreDir)
+	}
+	if ign == nil {
+		ign = newIgnoreMatcher(nil)
+	}
+	var extras []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if resolvedStore != "" && d.IsDir() {
+			if resolved := resolveExisting(path); resolved == resolvedStore ||
+				strings.HasPrefix(resolved, resolvedStore+string(filepath.Separator)) {
+				return filepath.SkipDir
+			}
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if ign.Match(relSlash, true) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if ign.Match(relSlash, false) {
+			return nil
+		}
+		if _, ok := keep[relSlash]; !ok {
+			extras = append(extras, relSlash)
+		}
+		return nil
+	})
+	return extras, err
+}
+
+// mirrorDeleteCount is mirrorDelete returning the count of removed files.
+func mirrorDeleteCount(
+	ctx context.Context, root string, entries []Entry, ign *ignoreMatcher, excludeStoreDir string,
+) (int, error) {
+	keep := make(map[string]Entry, len(entries))
+	for _, e := range entries {
+		keep[e.Path] = e
+	}
+	resolvedStore := ""
+	if excludeStoreDir != "" {
+		resolvedStore = resolveExisting(excludeStoreDir)
+	}
+	if ign == nil {
+		ign = newIgnoreMatcher(nil)
+	}
+	var dirs []string
+	deleted := 0
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if resolvedStore != "" && d.IsDir() {
+			if resolved := resolveExisting(path); resolved == resolvedStore ||
+				strings.HasPrefix(resolved, resolvedStore+string(filepath.Separator)) {
+				return filepath.SkipDir
+			}
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if ign.Match(relSlash, true) {
+				return filepath.SkipDir
+			}
+			dirs = append(dirs, path)
+			return nil
+		}
+		if ign.Match(relSlash, false) {
+			return nil
+		}
+		if _, ok := keep[relSlash]; !ok {
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+			deleted++
+		}
+		return nil
+	})
+	if err != nil {
+		return deleted, err
+	}
+	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
+	for _, d := range dirs {
+		if err := ctx.Err(); err != nil {
+			return deleted, err
+		}
+		_ = os.Remove(d)
+	}
+	return deleted, nil
+}

@@ -126,16 +126,6 @@ func (r *packReader) close() {
 	}
 }
 
-const (
-	packObjOfsDelta packObjType = 6
-	packObjRefDelta packObjType = 7
-	maxDeltaDepth               = 64
-	deltaCopyFlag               = 0x80
-	deltaDefaultSz              = 0x10000
-	deltaCopySizeSh             = 4
-	bitsPerByte                 = 8
-)
-
 // readObject loads one framed object payload from the pack via ReadAt.
 func (r *packReader) readObject(hash string) ([]byte, error) {
 	offset, ok := r.offsets[hash]
@@ -146,11 +136,7 @@ func (r *packReader) readObject(hash string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	lookup := func(h string) (uint64, bool) {
-		o, exists := r.offsets[h]
-		return o, exists
-	}
-	kind, payload, err := readPackedEntry(f, size, int64(offset), lookup, 0) //nolint:gosec // idx-validated offset
+	kind, payload, err := readPackedEntry(f, size, int64(offset)) //nolint:gosec // idx-validated offset
 	if err != nil {
 		return nil, err
 	}
@@ -174,14 +160,8 @@ func packKindName(kind packObjType) (string, error) {
 	}
 }
 
-// readPackedEntry decodes a packed object at off, resolving OFS_DELTA and
-// REF_DELTA chains recursively up to maxDeltaDepth.
-func readPackedEntry(
-	ra io.ReaderAt, packSize, off int64, lookup func(string) (uint64, bool), depth int,
-) (packObjType, []byte, error) {
-	if depth > maxDeltaDepth {
-		return 0, nil, errors.New("snapshot: pack delta depth exceeded")
-	}
+// readPackedEntry decodes a non-delta packed object at off.
+func readPackedEntry(ra io.ReaderAt, packSize, off int64) (packObjType, []byte, error) {
 	kind, size, dataOff, err := readPackEntryHeader(ra, packSize, off)
 	if err != nil {
 		return 0, nil, err
@@ -190,10 +170,6 @@ func readPackedEntry(
 	case packObjCommit, packObjTree, packObjBlob:
 		payload, err := inflateExact(ra, packSize, dataOff, size)
 		return kind, payload, err
-	case packObjOfsDelta:
-		return readOfsDelta(ra, packSize, off, dataOff, size, lookup, depth)
-	case packObjRefDelta:
-		return readRefDelta(ra, packSize, dataOff, size, lookup, depth)
 	default:
 		return 0, nil, fmt.Errorf("snapshot: unsupported pack object type %d", kind)
 	}
@@ -228,70 +204,6 @@ func readPackEntryHeader(
 	return kind, size, off + int64(pos), nil
 }
 
-func readOfsDelta(
-	ra io.ReaderAt, packSize, entryOff, dataOff int64, deltaSize uint64,
-	lookup func(string) (uint64, bool), depth int,
-) (packObjType, []byte, error) {
-	var buf [16]byte
-	avail := min(int64(len(buf)), packSize-dataOff)
-	n, err := ra.ReadAt(buf[:avail], dataOff)
-	if n == 0 && err != nil {
-		return 0, nil, errors.New("snapshot: truncated ofs-delta offset")
-	}
-	b := buf[0]
-	relOff := uint64(b & packSizeContMask)
-	pos := 1
-	for b&packSizeContHigh != 0 {
-		if pos >= n {
-			return 0, nil, errors.New("snapshot: truncated ofs-delta offset")
-		}
-		b = buf[pos]
-		pos++
-		relOff = ((relOff + 1) << packSizeShift) | uint64(b&packSizeContMask)
-	}
-	baseOff := entryOff - int64(relOff)
-	if baseOff < 0 || baseOff >= entryOff {
-		return 0, nil, errors.New("snapshot: ofs-delta base offset out of range")
-	}
-	baseKind, base, err := readPackedEntry(ra, packSize, baseOff, lookup, depth+1)
-	if err != nil {
-		return 0, nil, err
-	}
-	delta, err := inflateExact(ra, packSize, dataOff+int64(pos), deltaSize)
-	if err != nil {
-		return 0, nil, err
-	}
-	out, err := applyGitDelta(base, delta)
-	return baseKind, out, err
-}
-
-func readRefDelta(
-	ra io.ReaderAt, packSize, dataOff int64, deltaSize uint64,
-	lookup func(string) (uint64, bool), depth int,
-) (packObjType, []byte, error) {
-	var raw [sha1RawLen]byte
-	if dataOff+sha1RawLen > packSize {
-		return 0, nil, errors.New("snapshot: truncated ref-delta base hash")
-	}
-	if _, err := ra.ReadAt(raw[:], dataOff); err != nil {
-		return 0, nil, err
-	}
-	baseOff, ok := lookup(encodeHex(raw[:]))
-	if !ok {
-		return 0, nil, errors.New("snapshot: ref-delta base not found in pack")
-	}
-	baseKind, base, err := readPackedEntry(ra, packSize, int64(baseOff), lookup, depth+1) //nolint:gosec // idx offset
-	if err != nil {
-		return 0, nil, err
-	}
-	delta, err := inflateExact(ra, packSize, dataOff+sha1RawLen, deltaSize)
-	if err != nil {
-		return 0, nil, err
-	}
-	out, err := applyGitDelta(base, delta)
-	return baseKind, out, err
-}
-
 func inflateExact(ra io.ReaderAt, packSize, dataOff int64, size uint64) ([]byte, error) {
 	if dataOff < 0 || dataOff > packSize {
 		return nil, errors.New("snapshot: pack data offset out of range")
@@ -316,88 +228,4 @@ func inflateExact(ra io.ReaderAt, packSize, dataOff int64, size uint64) ([]byte,
 		}
 	}
 	return payload, nil
-}
-
-// applyGitDelta applies a Git pack delta buffer to base.
-func applyGitDelta(base, delta []byte) ([]byte, error) {
-	srcSize, pos, err := readDeltaVarint(delta, 0)
-	if err != nil || srcSize != uint64(len(base)) {
-		return nil, errors.New("snapshot: delta base size mismatch")
-	}
-	dstSize, pos, err := readDeltaVarint(delta, pos)
-	if err != nil {
-		return nil, errors.New("snapshot: invalid delta target size")
-	}
-	const maxPrealloc = 1 << 20
-	out := make([]byte, 0, min(dstSize, maxPrealloc))
-	for pos < len(delta) {
-		cmd := delta[pos]
-		pos++
-		if cmd&deltaCopyFlag != 0 {
-			var chunk []byte
-			chunk, pos, err = applyDeltaCopy(base, delta, pos, cmd)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, chunk...)
-			continue
-		}
-		if cmd == 0 {
-			return nil, errors.New("snapshot: reserved delta opcode 0")
-		}
-		if pos+int(cmd) > len(delta) {
-			return nil, errors.New("snapshot: delta insert out of range")
-		}
-		out = append(out, delta[pos:pos+int(cmd)]...)
-		pos += int(cmd)
-	}
-	if uint64(len(out)) != dstSize {
-		return nil, errors.New("snapshot: delta output size mismatch")
-	}
-	return out, nil
-}
-
-func applyDeltaCopy(base, delta []byte, pos int, cmd byte) (chunk []byte, nextPos int, err error) {
-	var copyOff, copySize uint64
-	for i := range 4 {
-		if cmd&(1<<i) != 0 {
-			if pos >= len(delta) {
-				return nil, pos, errors.New("snapshot: truncated delta copy offset")
-			}
-			copyOff |= uint64(delta[pos]) << (i * bitsPerByte)
-			pos++
-		}
-	}
-	for i := range 3 {
-		if cmd&(1<<(i+deltaCopySizeSh)) != 0 {
-			if pos >= len(delta) {
-				return nil, pos, errors.New("snapshot: truncated delta copy size")
-			}
-			copySize |= uint64(delta[pos]) << (i * bitsPerByte)
-			pos++
-		}
-	}
-	if copySize == 0 {
-		copySize = deltaDefaultSz
-	}
-	if copyOff+copySize > uint64(len(base)) || copyOff+copySize < copyOff {
-		return nil, pos, errors.New("snapshot: delta copy out of range")
-	}
-	return base[copyOff : copyOff+copySize], pos, nil
-}
-
-func readDeltaVarint(b []byte, pos int) (val uint64, nextPos int, err error) {
-	var shift uint
-	for {
-		if pos >= len(b) {
-			return 0, pos, errors.New("snapshot: truncated delta varint")
-		}
-		c := b[pos]
-		pos++
-		val |= uint64(c&packSizeContMask) << shift
-		if c&packSizeContHigh == 0 {
-			return val, pos, nil
-		}
-		shift += packSizeShift
-	}
 }

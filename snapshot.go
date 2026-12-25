@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -21,12 +22,16 @@ import (
 //
 //nolint:revive // exported name is part of the public API; snapshot.SnapshotResult reads fine
 type SnapshotResult struct {
-	// Commit is the snapshot id (Git commit hash). Empty if nothing changed.
+	// Commit is the snapshot id (Git commit hash).
+	// For Snapshot, empty means nothing changed; for SnapshotRoots, it always
+	// holds the valid head commit ID (check Changed instead).
 	Commit string
 	// Tree is the root tree hash.
 	Tree string
 	// Parent is the previous head commit for the stream, if any.
 	Parent string
+	// Changed reports whether a new commit was created.
+	Changed bool
 	// FilesChanged and BytesChanged summarize the diff vs the parent.
 	FilesChanged int
 	BytesChanged int64
@@ -65,7 +70,7 @@ func (s *Store) Snapshot(ctx context.Context, stream, root string) (*SnapshotRes
 	}
 	stamp := loadStamp(s.dir, stream)
 	w.ign = loadIgnoreCached(absRoot, w.ign)
-	newEntries, skipped, err := scanRoot(absRoot, s.maxFileSize(), w.ign.matcher)
+	newEntries, skipped, err := scanRoot(absRoot, s.maxFileSize(), w.ign.matcher, s.dir)
 	if err != nil {
 		return nil, err
 	}
@@ -145,11 +150,6 @@ func (s *Store) commitSnapshot(
 	if err := writeRefDur(s.dir, stream, commitHash, s.dur); err != nil {
 		return nil, wrapCommitErr(err)
 	}
-	if s.dur == DurabilityAlways {
-		if err := syncDir(filepath.Join(s.dir, "refs", "streams")); err != nil {
-			return nil, wrapCommitErr(err)
-		}
-	}
 	w.trees, w.treesHead = known, commitHash
 	cache.replace(entries)
 	//nolint:errcheck // best-effort cache save; a miss only costs a full re-hash
@@ -158,6 +158,7 @@ func (s *Store) commitSnapshot(
 		Commit:       commitHash,
 		Tree:         treeHash,
 		Parent:       parent,
+		Changed:      true,
 		FilesChanged: len(changed),
 		BytesChanged: bc,
 		Skipped:      skipped,
@@ -252,16 +253,27 @@ func (s *Store) loadEntriesFor(w *streamWriter, stream string) ([]Entry, *statCa
 
 // scanRoot stats every regular file under root (gitignore-aware).
 // Symlinks are captured git-style (mode 120000, blob = link target).
-func scanRoot(root string, maxFileSize int64, ign *ignoreMatcher) ([]Entry, int, error) {
+// excludeStoreDir, if non-empty, is always skipped even if not in .gitignore.
+func scanRoot(root string, maxFileSize int64, ign *ignoreMatcher, excludeStoreDir string) ([]Entry, int, error) {
 	var entries []Entry
 	var skipped int
-	sc := &scanContext{root: root, maxFileSize: maxFileSize, ign: ign}
+	resolvedStore := ""
+	if excludeStoreDir != "" {
+		resolvedStore = resolveExisting(excludeStoreDir)
+	}
+	sc := &scanContext{root: root, maxFileSize: maxFileSize, ign: ign, storeDir: resolvedStore}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs.ErrPermission) {
 				return nil
 			}
 			return err
+		}
+		if sc.storeDir != "" && d.IsDir() {
+			if resolved := resolveExisting(path); resolved == sc.storeDir ||
+				strings.HasPrefix(resolved, sc.storeDir+string(filepath.Separator)) {
+				return filepath.SkipDir
+			}
 		}
 		rel, rerr := filepath.Rel(sc.root, path)
 		if rerr != nil {
@@ -284,6 +296,7 @@ type scanContext struct {
 	root        string
 	maxFileSize int64
 	ign         *ignoreMatcher
+	storeDir    string
 }
 
 // handleEntry classifies and captures one filesystem entry during the walk.
@@ -428,9 +441,11 @@ type readJob struct {
 }
 
 // readEntry reads, hashes and stores one file's blob; content is not retained.
+// It opens without following symlinks, re-stats via the open descriptor to
+// prevent TOCTOU metadata drift or maxFileSize bypass, and updates e in place.
 func (s *Store) readEntry(root string, e *Entry) error {
 	full := filepath.Join(root, filepath.FromSlash(e.Path))
-	data, err := os.ReadFile(full)
+	f, err := openNoFollow(full)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			// File vanished between the scan and the read (concurrent
@@ -439,6 +454,36 @@ func (s *Store) readEntry(root string, e *Entry) error {
 			return nil
 		}
 		return fmt.Errorf("snapshot: read %s: %w", e.Path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("snapshot: stat %s: %w", e.Path, err)
+	}
+	if !info.Mode().IsRegular() {
+		e.Hash = ""
+		return nil
+	}
+	maxSize := s.maxFileSize()
+	if maxSize > 0 && info.Size() > maxSize {
+		e.Hash = ""
+		return nil
+	}
+	var data []byte
+	if maxSize > 0 {
+		data, err = io.ReadAll(io.LimitReader(f, maxSize+1))
+		if err != nil {
+			return fmt.Errorf("snapshot: read %s: %w", e.Path, err)
+		}
+		if int64(len(data)) > maxSize {
+			e.Hash = ""
+			return nil
+		}
+	} else {
+		data, err = io.ReadAll(f)
+		if err != nil {
+			return fmt.Errorf("snapshot: read %s: %w", e.Path, err)
+		}
 	}
 	hash, err := gitHash(kindBlob, data)
 	if err != nil {
@@ -453,6 +498,16 @@ func (s *Store) readEntry(root string, e *Entry) error {
 	if stored != hash {
 		return errors.New("snapshot: content hash mismatch")
 	}
+	ctime, ino := fileIdentity(full, info)
+	mode := modeFile
+	if info.Mode()&0o111 != 0 {
+		mode = modeExecutable
+	}
+	e.Mode = mode
+	e.Size = int64(len(data))
+	e.MTime = info.ModTime().UnixNano()
+	e.CTime = ctime
+	e.Ino = ino
 	e.Hash = hash
 	return nil
 }
@@ -549,10 +604,10 @@ func statUnchanged(old, cur *Entry) bool {
 // have been rewritten inside the same timestamp tick as the cached read.
 // Such entries are re-hashed instead of trusted (git's "racy clean" rule).
 func racyClean(o *Entry, stamp int64) bool {
-	if stamp == 0 || o.CTime == 0 {
-		return false // no stamp recorded, or no ctime on this platform
+	if stamp == 0 {
+		return false // no stamp recorded
 	}
-	return o.MTime >= stamp || o.CTime >= stamp
+	return o.MTime >= stamp || (o.CTime != 0 && o.CTime >= stamp)
 }
 
 // markDeletions records paths present before but absent now.

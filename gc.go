@@ -53,13 +53,11 @@ func (s *Store) GC(ctx context.Context, opts GCOptions) (*GCResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(streams) == 0 {
-		return &GCResult{}, nil
-	}
 
 	// Retention on linear chains: any ancestor of the head is permanent
 	// without ancestry rewriting, which this GC refuses to do (see Prune
-	// for the opt-in rewrite path). GC only sweeps unreachable objects.
+	// for the opt-in rewrite path). GC only sweeps unreachable objects
+	// (including orphans and stale .tmp-* files when no streams exist).
 	reachable, err := s.markReachable(ctx, streams)
 	if err != nil {
 		return nil, err

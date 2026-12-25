@@ -134,7 +134,7 @@ func TestMirrorDeleteStopsOnCancelledContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := mirrorDelete(ctx, root, nil); !errors.Is(err, context.Canceled) {
+	if err := mirrorDelete(ctx, root, nil, nil, ""); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 	left, _ := os.ReadDir(root)

@@ -71,10 +71,14 @@ func (s *Store) Pack(ctx context.Context) (*PackResult, error) {
 		return nil, err
 	}
 	// Make the new pack visible to readers before any loose object goes away,
-	// so a concurrent read never sees neither copy.
+	// so a concurrent read never sees neither copy. Close superseded pack FDs.
 	s.mu.Lock()
+	oldPacks := s.packs
 	s.packs = nil
 	s.mu.Unlock()
+	for _, p := range oldPacks {
+		p.close()
+	}
 	// remove now-packed loose objects
 	for _, hash := range loose {
 		if err := os.Remove(objectPath(s.dir, hash)); err != nil && !os.IsNotExist(err) {

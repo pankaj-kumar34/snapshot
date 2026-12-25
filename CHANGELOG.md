@@ -6,6 +6,49 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Multi-folder agent-first API**: `SnapshotRoots`, `PreviewRevert` (read-only),
+  incremental `RevertRoots` (skips unchanged files to preserve mtimes and
+  supports pre-revert safety snapshots via `RevertOpts.SaveCurrent` / `RedoID`),
+  `RevertPath` (preserves full relative paths for files and directories),
+  `Fork`, and `DeleteStream` (reclaim abandoned chat streams via `GC` without
+  rewriting surviving IDs).
+- `SnapshotResult.Changed` reports whether a new commit was written.
+- `Harness.Fork` and `Harness.DeleteStream` helpers.
+
+### Changed
+- Removed Git alternates (`WithAlternates`, `WithExtraObjectDirs`,
+  `HarnessOptions.UseGitAlternates`) and external pack delta decoding
+  (`OFS_DELTA`/`REF_DELTA`) so snapshots are fully self-contained and never
+  depend on `.git/objects`.
+
+### Fixed
+- **Restore safety**: handle file↔directory type collisions, refuse traversing
+  intermediate symlink directories, write restored files atomically via
+  temp-file + rename, load mirror-delete ignore rules from the checkpoint's
+  `.gitignore`, and always exclude custom `StoreDir` locations in both
+  `scanRoot` and `mirrorDelete`.
+- **RestorePath**: normalize paths and reject `RestoreOpts.Mirror` on
+  sub-paths so it cannot delete unrelated files.
+- **Snapshot TOCTOU**: open files with `O_NOFOLLOW` on Unix, re-stat via the
+  open descriptor, enforce `MaxFileSize`, and update entry metadata from the
+  descriptor.
+- **racyClean**: check `MTime >= stamp` even when `CTime == 0`.
+- **Concurrency & FDs**: guard `Log`, `Diff`, `DiffLines`, `Restore`, and
+  `RestorePath` with `s.maint.RLock()`; suppress watcher churn while restoring;
+  synchronize `Store.Close()` against active maintenance/reads; close old
+  `*packReader` descriptors in `Pack()`.
+- **Object framing**: track zlib compression explicitly instead of sniffing
+  byte 0 (`0x78`).
+- **GC**: sweep orphaned objects and stale `.tmp-*` files even when no streams
+  exist.
+- **VerifySink**: verify blob hashes, not just file existence.
+- **Ignore matcher**: anchor patterns containing a middle `/` to root per
+  gitignore spec.
+- **snapshotctl**: strict `HEAD~N` parsing (rejects trailing garbage).
+- **NewHarness**: use `filepath.Join(worktree, ".snapshot")`.
+- Removed duplicate `syncDir` on `refs/streams` under `DurabilityAlways`.
+
 ## [0.4.2] - 2026-12-25
 
 ### Fixed

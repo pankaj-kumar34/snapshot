@@ -122,7 +122,7 @@ func TestSubtreeReuseMatchesFullRebuild(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		entries, _, err := scanRoot(work, 0, loadIgnore(work))
+		entries, _, err := scanRoot(work, 0, loadIgnore(work), "")
 		if err != nil {
 			t.Fatal(err)
 		}

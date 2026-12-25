@@ -49,6 +49,9 @@ func (m *ignoreMatcher) add(pattern string) {
 	anchor := strings.HasPrefix(pattern, "/")
 	if anchor {
 		pattern = pattern[1:]
+	} else if strings.Contains(pattern, "/") {
+		// Per gitignore spec, a slash in the beginning or middle anchors the pattern to root.
+		anchor = true
 	}
 	m.patterns = append(m.patterns, ignorePattern{
 		negate:  negate,
