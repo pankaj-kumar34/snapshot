@@ -160,15 +160,12 @@ func TestIncrementalSnapshotIsCheaper(t *testing.T) {
 }
 
 func TestLogEntryTimeParsedFromCommit(t *testing.T) {
-	framed := []byte(
-		"commit 42\x00tree t\nparent p\nauthor snapshot <snapshot@localhost> 1700000000 +0000\n" +
+	body := []byte(
+		"tree t\nparent p\nauthor snapshot <snapshot@localhost> 1700000000 +0000\n" +
 			"committer snapshot <snapshot@localhost> 1700000000 +0000\n\nsnapshot\n\n" +
 			"Snapshot-Stream: main\nSnapshot-Files-Changed: 1\n",
 	)
-	m, err := parseCommitPayload("42", framed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := parseCommitBody("42", body)
 	want := time.Unix(1700000000, 0).UTC()
 	if !m.Time.Equal(want) {
 		t.Fatalf("Time = %v, want %v", m.Time, want)
@@ -176,11 +173,8 @@ func TestLogEntryTimeParsedFromCommit(t *testing.T) {
 }
 
 func TestLogEntryTimeMalformedCommitIsZero(t *testing.T) {
-	framed := []byte("commit 42\x00tree t\nauthor snapshot <snapshot@localhost> notanumber +0000\n")
-	m, err := parseCommitPayload("42", framed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	body := []byte("tree t\nauthor snapshot <snapshot@localhost> notanumber +0000\n")
+	m := parseCommitBody("42", body)
 	if !m.Time.IsZero() {
 		t.Fatalf("Time = %v, want zero", m.Time)
 	}

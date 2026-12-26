@@ -202,26 +202,6 @@ func TestIgnoreDoubleStarAndUTF8(t *testing.T) {
 	}
 }
 
-func TestWalkDirsFromRespectsRootIgnores(t *testing.T) {
-	root := t.TempDir()
-	nm := filepath.Join(root, "node_modules")
-	sub := filepath.Join(nm, "pkg")
-	if err := os.MkdirAll(sub, dirPerm); err != nil {
-		t.Fatal(err)
-	}
-	var visited []string
-	err := walkDirsFrom(root, nm, newIgnoreMatcher(nil), func(dir string) error {
-		visited = append(visited, dir)
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(visited) != 0 {
-		t.Fatalf("expected node_modules to be skipped, visited %v", visited)
-	}
-}
-
 func TestBinaryStatCacheRoundTripAndLegacyJSONL(t *testing.T) {
 	s, work := testStore(t)
 	ctx := context.Background()

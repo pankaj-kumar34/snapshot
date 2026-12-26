@@ -64,15 +64,6 @@ func (s *Store) readCommitMetaStore(hash string) (*CommitMeta, error) {
 	return parseCommitBody(hash, payload), nil
 }
 
-// parseCommitPayload decodes a full git-framed commit object.
-func parseCommitPayload(hash string, framed []byte) (*CommitMeta, error) {
-	payload := framed
-	if i := bytes.IndexByte(payload, 0); i >= 0 {
-		payload = payload[i+1:]
-	}
-	return parseCommitBody(hash, payload), nil
-}
-
 // parseCommitBody decodes an unframed commit object body.
 func parseCommitBody(hash string, payload []byte) *CommitMeta {
 	m := &CommitMeta{Hash: hash, Time: time.Time{}}

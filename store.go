@@ -99,7 +99,7 @@ func (s *Store) Close() error {
 	// Wait for any in-flight maintenance or read operations to finish before
 	// releasing the cross-process lock.
 	s.maint.Lock()
-	s.maint.Unlock()
+	defer s.maint.Unlock()
 	return s.lock.release()
 }
 

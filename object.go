@@ -79,7 +79,7 @@ func (s *Store) writeObjectWithHash(kind objectKind, data []byte, hash string) (
 		return "", err
 	}
 	if err := os.Rename(tmpName, dst); err != nil {
-		if os.IsExist(err) { // lost race; fine
+		if os.IsExist(err) || s.objectExists(hash) { // lost race; Windows may return AccessDenied
 			return hash, nil
 		}
 		return "", err
@@ -100,19 +100,6 @@ func (s *Store) readObject(hash string) ([]byte, error) {
 		return nil, err
 	}
 	return stripObjectHeader(raw, compressed, hash)
-}
-
-// readFramed returns the decompressed, git-framed ("<kind> <size>\0" + payload)
-// bytes of an object from wherever it lives (loose or packed).
-func (s *Store) readFramed(hash string) ([]byte, error) {
-	raw, compressed, err := s.readRawObject(hash)
-	if err != nil {
-		return nil, err
-	}
-	if compressed {
-		return decompress(raw)
-	}
-	return raw, nil
 }
 
 // readRawObject reads a loose zlib-compressed object from the store.
@@ -177,18 +164,6 @@ func atomicWriteFile(path string, data []byte, fsync bool) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
-}
-
-func compressTo(f *os.File, data []byte, dur Durability) error {
-	zw, err := newZlibWriter(f, dur)
-	if err != nil {
-		return err
-	}
-	if _, err := zw.Write(data); err != nil {
-		zw.Close()
-		return err
-	}
-	return zw.Close()
 }
 
 func compressFramedTo(f *os.File, header, data []byte, dur Durability) error {

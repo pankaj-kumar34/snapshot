@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"bytes"
 	"os"
 	"testing"
 )
@@ -44,5 +45,8 @@ func readCommitMeta(dir, hash string) (*CommitMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseCommitPayload(hash, payload)
+	if i := bytes.IndexByte(payload, 0); i >= 0 {
+		payload = payload[i+1:]
+	}
+	return parseCommitBody(hash, payload), nil
 }
