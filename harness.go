@@ -24,9 +24,6 @@ import (
 //
 //	// before a turn, cheap guard:
 //	changed, _ := h.ChangedSince(ctx, lastCP.ID)
-//
-//	// end of session:
-//	_ = h.Prune(ctx, snapshot.RetentionPolicy{KeepLast: 50, AllowRewrite: true})
 type Harness struct {
 	store  *Store
 	stream string
@@ -174,28 +171,6 @@ func (h *Harness) History(ctx context.Context, limit int) ([]LogEntry, error) {
 // Diff shows what changed between two checkpoints (path level).
 func (h *Harness) Diff(ctx context.Context, from, to string) ([]DiffEntry, error) {
 	return h.store.Diff(ctx, from, to)
-}
-
-// DiffLines shows line-level changes between two checkpoints.
-func (h *Harness) DiffLines(ctx context.Context, from, to string, limit int) ([]LineDiff, error) {
-	return h.store.DiffLines(ctx, from, to, limit)
-}
-
-// Events exposes the store event channel (for watch mode).
-func (h *Harness) Events() <-chan Event { return h.store.Events() }
-
-// StartWatch launches the event-driven watcher in a goroutine. Cancel via
-// the context.
-func (h *Harness) StartWatch(ctx context.Context, opts WatchOpts) {
-	go func() {
-		//nolint:errcheck // watch runs until ctx cancel; ctx.Err() is the "error"
-		_ = h.store.Watch(ctx, h.stream, h.root, opts)
-	}()
-}
-
-// Prune trims history (see RetentionPolicy for the ancestry caveat).
-func (h *Harness) Prune(ctx context.Context, policy RetentionPolicy) (*PruneResult, error) {
-	return h.store.Prune(ctx, policy)
 }
 
 // Fork creates a new stream branching from cpID (for chat branching).

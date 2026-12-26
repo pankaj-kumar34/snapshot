@@ -10,36 +10,6 @@ import (
 	"time"
 )
 
-func bigWorktree(t *testing.T, work string, n int) {
-	t.Helper()
-	for i := 0; i < n; i++ {
-		writeFile(t, work, fmt.Sprintf("d%d/f%03d.txt", i%5, i), fmt.Sprintf("content %d", i))
-	}
-}
-
-func TestSinkReplicatesPackedObjects(t *testing.T) {
-	ctx := context.Background()
-	s, work := testStore(t)
-	bigWorktree(t, work, 600)
-	if _, err := s.Snapshot(ctx, "main", work); err != nil {
-		t.Fatal(err)
-	}
-	if pr, err := s.Pack(ctx); err != nil || pr.ObjectsPacked == 0 {
-		t.Fatalf("pack: %+v %v", pr, err)
-	}
-	sink, err := NewSink(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sink.Replicate(ctx, s); err != nil {
-		t.Fatal(err)
-	}
-	n, err := sink.VerifySink(ctx)
-	if err != nil || n < 600 {
-		t.Fatalf("sink verify after pack: n=%d err=%v", n, err)
-	}
-}
-
 func TestStreamNamesDoNotCollide(t *testing.T) {
 	ctx := context.Background()
 	s, work := testStore(t)
@@ -56,52 +26,6 @@ func TestStreamNamesDoNotCollide(t *testing.T) {
 		if err != nil || len(l) != want {
 			t.Fatalf("stream %q: %d entries (err %v), want %d", stream, len(l), err, want)
 		}
-	}
-}
-
-func TestPrunePreservesCommitMetadata(t *testing.T) {
-	ctx := context.Background()
-	s, work := testStore(t)
-	for i := 0; i < 4; i++ {
-		writeFile(t, work, "a.txt", fmt.Sprintf("version-%d", i))
-		if _, err := s.Snapshot(ctx, "main", work); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(1100 * time.Millisecond)
-	}
-	before, _ := s.Log(ctx, "main", 0)
-	if _, err := s.Prune(ctx, RetentionPolicy{KeepLast: 2, AllowRewrite: true}); err != nil {
-		t.Fatal(err)
-	}
-	after, err := s.Log(ctx, "main", 0)
-	if err != nil || len(after) != 2 {
-		t.Fatalf("after prune: %d entries, err %v", len(after), err)
-	}
-	for i := range after {
-		if after[i].FilesChanged != before[i].FilesChanged || after[i].BytesChanged != before[i].BytesChanged {
-			t.Errorf("entry %d lost change counts: %+v vs %+v", i, after[i], before[i])
-		}
-		if !after[i].Time.Equal(before[i].Time) {
-			t.Errorf("entry %d timestamp changed: %s -> %s", i, before[i].Time, after[i].Time)
-		}
-	}
-}
-
-func TestPruneKeepYoungerThanCombinesWithKeepLast(t *testing.T) {
-	ctx := context.Background()
-	s, work := testStore(t)
-	for i := 0; i < 4; i++ {
-		writeFile(t, work, "a.txt", fmt.Sprintf("v%d", i))
-		if _, err := s.Snapshot(ctx, "main", work); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// KeepLast alone would keep 1; all four are younger than an hour.
-	if _, err := s.Prune(ctx, RetentionPolicy{KeepLast: 1, KeepYoungerThan: time.Hour, AllowRewrite: true}); err != nil {
-		t.Fatal(err)
-	}
-	if l, _ := s.Log(ctx, "main", 0); len(l) != 4 {
-		t.Fatalf("kept %d snapshots, want 4 (all younger than the cutoff)", len(l))
 	}
 }
 
@@ -137,37 +61,6 @@ func TestGCReapsOnlyStaleTempFiles(t *testing.T) {
 	}
 }
 
-func TestSnapshotAfterPackWithCorruptStatCache(t *testing.T) {
-	ctx := context.Background()
-	dir, work := t.TempDir(), t.TempDir()
-	s, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bigWorktree(t, work, 600)
-	if _, err := s.Snapshot(ctx, "main", work); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Pack(ctx); err != nil {
-		t.Fatal(err)
-	}
-	s.Close()
-	cache := filepath.Join(dir, "cache", "main.statcache")
-	if err := os.WriteFile(cache, []byte("{not json\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	s2, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s2.Close()
-	writeFile(t, work, "d0/f000.txt", "changed")
-	r, err := s2.Snapshot(ctx, "main", work)
-	if err != nil || r.FilesChanged != 1 {
-		t.Fatalf("snapshot with packed history and corrupt cache: %+v %v", r, err)
-	}
-}
-
 func TestChangedSinceComparesAgainstGivenCheckpoint(t *testing.T) {
 	ctx := context.Background()
 	work := t.TempDir()
@@ -191,8 +84,8 @@ func TestChangedSinceComparesAgainstGivenCheckpoint(t *testing.T) {
 	}
 }
 
-// Snapshots and GC/Prune run concurrently; no snapshot may lose its blobs.
-func TestGCAndPruneDoNotCorruptConcurrentSnapshots(t *testing.T) {
+// Snapshots and GC run concurrently; no snapshot may lose its blobs.
+func TestGCDoesNotCorruptConcurrentSnapshots(t *testing.T) {
 	ctx := context.Background()
 	s, work := testStore(t)
 	writeFile(t, work, "keep.txt", "stable")
@@ -220,10 +113,6 @@ func TestGCAndPruneDoNotCorruptConcurrentSnapshots(t *testing.T) {
 			default:
 			}
 			if _, err := s.GC(ctx, GCOptions{}); err != nil {
-				errc <- err
-				return
-			}
-			if _, err := s.Prune(ctx, RetentionPolicy{KeepLast: 5, AllowRewrite: true}); err != nil {
 				errc <- err
 				return
 			}

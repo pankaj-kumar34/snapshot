@@ -245,9 +245,6 @@ func (s *Store) RevertRoots(
 		res.RedoID = safety.Commit
 	}
 
-	s.restoring.Add(1)
-	defer s.restoring.Add(-1)
-
 	m, err := s.readCommitMetaStore(id)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: resolve %s: %w", id, err)
@@ -331,8 +328,6 @@ func (s *Store) RevertPath(
 
 	s.maint.RLock()
 	defer s.maint.RUnlock()
-	s.restoring.Add(1)
-	defer s.restoring.Add(-1)
 
 	m, err := s.readCommitMetaStore(id)
 	if err != nil {
@@ -433,8 +428,6 @@ func (s *Store) restoreIncremental(ctx context.Context, stream, id, root string)
 	}
 	s.maint.RLock()
 	defer s.maint.RUnlock()
-	s.restoring.Add(1)
-	defer s.restoring.Add(-1)
 
 	m, err := s.readCommitMetaStore(id)
 	if err != nil {

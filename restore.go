@@ -184,6 +184,25 @@ func (s *Store) Diff(_ context.Context, a, b string) ([]DiffEntry, error) {
 	return diffMaps(oldMap, newMap), nil
 }
 
+func diffMaps(a, b map[string]Entry) []DiffEntry {
+	var out []DiffEntry
+	for path, e := range b {
+		o, ok := a[path]
+		if !ok {
+			out = append(out, DiffEntry{Path: path, State: "A"})
+		} else if o.Hash != e.Hash || o.Mode != e.Mode {
+			out = append(out, DiffEntry{Path: path, State: "M"})
+		}
+	}
+	for path := range a {
+		if _, ok := b[path]; !ok {
+			out = append(out, DiffEntry{Path: path, State: "D"})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
 // RestoreOpts controls Restore behavior.
 type RestoreOpts struct {
 	// Mirror deletes files in the target that are not in the snapshot,
@@ -201,8 +220,6 @@ func (s *Store) Restore(ctx context.Context, id, target string, opts RestoreOpts
 	}
 	s.maint.RLock()
 	defer s.maint.RUnlock()
-	s.restoring.Add(1)
-	defer s.restoring.Add(-1)
 	absTarget, err := filepath.Abs(target)
 	if err != nil {
 		return fmt.Errorf("snapshot: resolve target: %w", err)
@@ -399,8 +416,6 @@ func (s *Store) RestorePath(ctx context.Context, id, path, target string, opts R
 	}
 	s.maint.RLock()
 	defer s.maint.RUnlock()
-	s.restoring.Add(1)
-	defer s.restoring.Add(-1)
 
 	clean, rootMatch, err := cleanSubPath(path)
 	if err != nil {

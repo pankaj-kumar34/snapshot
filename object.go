@@ -7,7 +7,6 @@ import (
 	//nolint:gosec // SHA-1 is mandated by the Git object format; not used for security.
 	"crypto/sha1"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -116,24 +115,16 @@ func (s *Store) readFramed(hash string) ([]byte, error) {
 	return raw, nil
 }
 
-// readRawObject finds an object: loose first, then packfiles.
-// Loose data is zlib-compressed; packed data arrives inflated.
+// readRawObject reads a loose zlib-compressed object from the store.
 func (s *Store) readRawObject(hash string) (data []byte, compressed bool, err error) {
 	if len(hash) < 2 {
 		return nil, false, os.ErrNotExist
 	}
 	data, err = os.ReadFile(objectPath(s.dir, hash))
-	if err == nil {
-		return data, true, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
 		return nil, false, err
 	}
-	packed, perr := s.readFromPack(hash)
-	if perr == nil {
-		return packed, false, nil
-	}
-	return nil, false, perr
+	return data, true, nil
 }
 
 // stripObjectHeader decompresses (if compressed) and removes the
@@ -154,62 +145,13 @@ func stripObjectHeader(data []byte, compressed bool, hash string) ([]byte, error
 	return out[i+1:], nil
 }
 
-// objectExists reports whether an object is present in the store (loose or packed).
+// objectExists reports whether an object is present in the store.
 func (s *Store) objectExists(hash string) bool {
 	if len(hash) < 2 {
 		return false
 	}
-	if _, err := os.Stat(objectPath(s.dir, hash)); err == nil {
-		return true
-	}
-	return s.inPack(hash)
-}
-
-// readFromPack looks up hash in all known packfiles.
-func (s *Store) readFromPack(hash string) ([]byte, error) {
-	packs, err := s.packReaders()
-	if err != nil {
-		return nil, err
-	}
-	for _, p := range packs {
-		payload, err := p.readObject(hash)
-		if err == nil {
-			return payload, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-	}
-	return nil, os.ErrNotExist
-}
-
-// inPack reports whether hash is present in any packfile.
-func (s *Store) inPack(hash string) bool {
-	packs, err := s.packReaders()
-	if err != nil {
-		return false
-	}
-	for _, p := range packs {
-		if _, ok := p.offsets[hash]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-// packReaders lazily discovers packfiles, refreshing after Pack runs.
-func (s *Store) packReaders() ([]*packReader, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.packs != nil {
-		return s.packs, nil
-	}
-	packs, err := loadPackReaders(s.dir)
-	if err != nil {
-		return nil, err
-	}
-	s.packs = packs
-	return packs, nil
+	_, err := os.Stat(objectPath(s.dir, hash))
+	return err == nil
 }
 
 // atomicWriteFile writes data via temp file + rename. When fsync is true, the

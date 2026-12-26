@@ -3,7 +3,6 @@ package snapshot
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -155,19 +154,6 @@ func TestTruncatedStructuresDoNotPanic(t *testing.T) {
 		t.Fatalf("markTreeHierarchy unexpected error: %v", err)
 	}
 
-	// Truncated pack idx claiming 10 entries.
-	idxPath := filepath.Join(t.TempDir(), "pack-bad.idx")
-	raw := make([]byte, 8+packIdxFanoutCount*4+10)
-	copy(raw[:4], "\xfftOc")
-	binary.BigEndian.PutUint32(raw[4:8], 2)
-	binary.BigEndian.PutUint32(raw[8+(packIdxFanoutCount-1)*4:], 10)
-	if err := os.WriteFile(idxPath, raw, filePerm); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := openPackReader("missing.pack", idxPath); err == nil {
-		t.Fatal("expected error for truncated pack idx")
-	}
-
 	// Short/empty hashes do not panic.
 	if s.objectExists("") || s.objectExists("a") {
 		t.Fatal("short hash should not exist")
@@ -186,28 +172,6 @@ func TestHarnessRollbackPathEmptyStream(t *testing.T) {
 	defer h.Close()
 	if err := h.RollbackPath(context.Background(), "", "a.txt"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
-	}
-}
-
-func TestDiffLinesLCSPrefixSuffixTrim(t *testing.T) {
-	oldLines := []string{"h1", "h2", "old", "t1", "t2"}
-	newLines := []string{"h1", "h2", "new", "t1", "t2"}
-	got := diffLinesLCS(oldLines, newLines)
-	want := []LineChange{
-		{Kind: ' ', Text: "h1"},
-		{Kind: ' ', Text: "h2"},
-		{Kind: '-', Text: "old"},
-		{Kind: '+', Text: "new"},
-		{Kind: ' ', Text: "t1"},
-		{Kind: ' ', Text: "t2"},
-	}
-	if len(got) != len(want) {
-		t.Fatalf("len = %d, want %d (%+v)", len(got), len(want), got)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("diff[%d] = %+v, want %+v", i, got[i], want[i])
-		}
 	}
 }
 

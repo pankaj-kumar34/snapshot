@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 )
 
 // Durability controls how aggressively writes are synchronized to disk.
@@ -28,19 +27,15 @@ const (
 type Store struct {
 	dir     string // absolute path to the .snapshot directory
 	dur     Durability
-	maxFile int64         // per-file capture limit; 0 disables
-	packs   []*packReader // lazily loaded packfile readers
+	maxFile int64 // per-file capture limit; 0 disables
 	lock    *flock
 	mu      sync.Mutex // guards per-stream writers map
-	// maint orders destructive maintenance (GC, Prune) against snapshots:
-	// Snapshot holds it shared, GC/Prune exclusively, so a sweep can never
+	// maint orders destructive maintenance (GC) against snapshots:
+	// Snapshot holds it shared, GC exclusively, so a sweep can never
 	// delete blobs written by a snapshot that has not published its ref yet.
-	maint     sync.RWMutex
-	restoring atomic.Int32 // >0 while Restore/Revert mutates a worktree
-	writers   map[string]*streamWriter
-	closed    bool
-	evOnce    sync.Once
-	evCh      chan Event
+	maint   sync.RWMutex
+	writers map[string]*streamWriter
+	closed  bool
 }
 
 // Open opens (or initializes) a snapshot store at dir, which is conventionally
@@ -102,15 +97,8 @@ func (s *Store) Close() error {
 		w.mu.Unlock()
 	}
 	// Wait for any in-flight maintenance or read operations to finish before
-	// closing packfile descriptors and releasing the cross-process lock.
+	// releasing the cross-process lock.
 	s.maint.Lock()
-	s.mu.Lock()
-	packs := s.packs
-	s.packs = nil
-	s.mu.Unlock()
-	for _, p := range packs {
-		p.close()
-	}
 	s.maint.Unlock()
 	return s.lock.release()
 }

@@ -25,10 +25,9 @@ type GCResult struct {
 }
 
 // GC deletes loose objects that are unreachable from every stream head (for
-// example blobs left behind by failed snapshots or by Prune), compacts or
-// removes packfiles containing unreachable objects, and reaps stale temp
-// files. It never removes a snapshot or changes an ID. It excludes concurrent
-// snapshots while it runs.
+// example blobs left behind by failed snapshots or deleted streams) and reaps
+// stale temp files. It never removes a snapshot or changes an ID. It excludes
+// concurrent snapshots while it runs.
 func (s *Store) GC(ctx context.Context, opts GCOptions) (*GCResult, error) {
 	if err := s.checkOpen(); err != nil {
 		return nil, err
@@ -40,10 +39,6 @@ func (s *Store) GC(ctx context.Context, opts GCOptions) (*GCResult, error) {
 		return nil, err
 	}
 
-	// Retention on linear chains: any ancestor of the head is permanent
-	// without ancestry rewriting, which this GC refuses to do (see Prune
-	// for the opt-in rewrite path). GC only sweeps unreachable objects
-	// (including orphans and stale .tmp-* files when no streams exist).
 	reachable, err := s.markReachable(ctx, streams)
 	if err != nil {
 		return nil, err
@@ -52,119 +47,11 @@ func (s *Store) GC(ctx context.Context, opts GCOptions) (*GCResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	packSwp, err := s.sweepPacks(reachable, opts.DryRun)
-	if err != nil {
-		return nil, err
-	}
 	return &GCResult{
 		DryRun:         opts.DryRun,
-		ObjectsDeleted: swp.Deleted + packSwp.Deleted,
-		BytesReclaimed: swp.Bytes + packSwp.Bytes,
+		ObjectsDeleted: swp.Deleted,
+		BytesReclaimed: swp.Bytes,
 	}, nil
-}
-
-// sweepPacks removes packfiles with no reachable objects and repacks packs
-// that contain a mix of reachable and unreachable objects. Caller must hold
-// s.maint.Lock().
-func (s *Store) sweepPacks(reachable map[string]bool, dryRun bool) (sweepResult, error) {
-	packs, err := s.packReaders()
-	if err != nil {
-		return sweepResult{}, err
-	}
-	var res sweepResult
-	var toRemove []*packReader
-	for _, p := range packs {
-		keep := make([]string, 0, len(p.offsets))
-		for h := range p.offsets {
-			if reachable[h] {
-				keep = append(keep, h)
-			}
-		}
-		dead := len(p.offsets) - len(keep)
-		if dead == 0 {
-			continue
-		}
-		oldBytes := fileSize(p.packPath) + fileSize(p.idxPath)
-		if dryRun {
-			res.Deleted += dead
-			if len(keep) == 0 {
-				res.Bytes += oldBytes
-			} else if len(p.offsets) > 0 {
-				res.Bytes += oldBytes * int64(dead) / int64(len(p.offsets))
-			}
-			continue
-		}
-		var newBytes int64
-		if len(keep) > 0 {
-			sort.Strings(keep)
-			repacked, err := s.repackFromReader(p, keep)
-			if err != nil {
-				return res, err
-			}
-			if repacked.PackFile == p.packPath {
-				continue // unchanged pack
-			}
-			newBytes = fileSize(repacked.PackFile) + fileSize(repacked.IdxFile)
-		}
-		res.Deleted += dead
-		if oldBytes > newBytes {
-			res.Bytes += oldBytes - newBytes
-		}
-		toRemove = append(toRemove, p)
-	}
-	if len(toRemove) == 0 {
-		return res, nil
-	}
-	return res, s.removePackReaders(toRemove)
-}
-
-func (s *Store) removePackReaders(toRemove []*packReader) error {
-	s.mu.Lock()
-	oldAll := s.packs
-	s.packs = nil
-	s.mu.Unlock()
-	for _, p := range oldAll {
-		p.close()
-	}
-	for _, p := range toRemove {
-		if err := os.Remove(p.packPath); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if err := os.Remove(p.idxPath); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Store) repackFromReader(p *packReader, keep []string) (*PackResult, error) {
-	f, size, err := p.openFile()
-	if err != nil {
-		return nil, err
-	}
-	res, packed, err := s.writePackFromObjs(keep, func(hash string) (packObjType, []byte, error) {
-		off, ok := p.offsets[hash]
-		if !ok {
-			return 0, nil, fmt.Errorf("snapshot: missing packed object %s", hash)
-		}
-		return readPackedEntry(f, size, int64(off)) //nolint:gosec // idx-validated offset
-	})
-	if err != nil {
-		return nil, err
-	}
-	if len(packed) != len(keep) {
-		return nil, fmt.Errorf("snapshot: repack exceeded %d-byte limit (%d of %d objects)",
-			packMaxBytes, len(packed), len(keep))
-	}
-	return res, nil
-}
-
-func fileSize(path string) int64 {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return 0
-	}
-	return fi.Size()
 }
 
 // markReachable marks every object reachable from stream heads.

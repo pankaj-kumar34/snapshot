@@ -6,6 +6,35 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-26
+
+Streamlined `snapshot` to a zero-dependency, stdlib-only, agent-first core
+library.
+
+### Breaking Changes
+- **Module path**: bumped to `github.com/pankaj-kumar34/snapshot/v2`.
+- **Removed `Session` wrapper** (`Store.NewSession`, `Session.Checkpoint`,
+  `Session.Log`). Use `Store` or `Harness` directly.
+- **Removed `fsnotify` watcher & event channel** (`Store.Watch`, `Store.Events`,
+  `Harness.StartWatch`, `Harness.Events`, `Event`, `EventKind`, `WatchOpts`).
+  Agent harnesses invoke checkpoints deterministically from tool hooks.
+- **Removed line-level LCS diff engine** (`Store.DiffLines`,
+  `Harness.DiffLines`, `LineDiff`, `LineChange`, `FormatUnified`). Path-level
+  `Store.Diff` / `Harness.Diff` remain.
+- **Removed ancestry-rewriting `Prune`** (`Store.Prune`, `Harness.Prune`,
+  `RetentionPolicy`, `PruneResult`, `ErrRewriteDisabled`). Delete old streams
+  with `DeleteStream` and reclaim orphans with `GC` without rewriting IDs.
+- **Removed `Sink` off-directory replication** (`NewSink`, `Sink.Replicate`,
+  `Sink.VerifySink`, `Sink.Dir`).
+- **Removed packfile engine** (`Store.Pack`, `PackResult`, `PackThreshold`).
+  All objects are stored as loose Git-compatible SHA-1 objects.
+
+### Changed
+- **Zero external dependencies**: dropped `github.com/fsnotify/fsnotify` and
+  `golang.org/x/sys` from `go.mod`.
+- **Smaller core**: removed ~3,200 lines of code and tests; `go test -race ./...`
+  runtime dropped from ~119s to ~10s.
+
 ## [1.0.0] - 2026-12-26
 
 ### Breaking Changes

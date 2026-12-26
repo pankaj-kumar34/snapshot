@@ -55,15 +55,6 @@ func TestHarnessFullLifecycle(t *testing.T) {
 		t.Fatalf("no changes since cp2, guard should report false with head ID: changed=%v cp3=%+v", changed, cp3)
 	}
 
-	// agent output review: line diff between turns
-	diffs, err := h.DiffLines(ctx, cp1.ID, cp2.ID, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(diffs) == 0 {
-		t.Fatal("expected diffs between turns")
-	}
-
 	// agent ruined everything: full rollback to turn 1
 	if err := h.Rollback(ctx, cp1.ID); err != nil {
 		t.Fatal(err)
@@ -95,20 +86,13 @@ func TestHarnessFullLifecycle(t *testing.T) {
 		t.Fatalf("path rollback clobbered util.go: %q", b)
 	}
 
-	// history + prune at session end
+	// history at session end
 	hist, err := h.History(ctx, 10)
 	if err != nil || len(hist) < 3 {
 		t.Fatalf("history: %v len=%d", err, len(hist))
 	}
-	pr, err := h.Prune(ctx, RetentionPolicy{KeepLast: 2, AllowRewrite: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(pr.Pruned) == 0 {
-		t.Fatal("prune should have removed old snapshots")
-	}
 	if _, err := h.Verify(ctx); err != nil {
-		t.Fatalf("verify after prune: %v", err)
+		t.Fatalf("verify: %v", err)
 	}
 }
 

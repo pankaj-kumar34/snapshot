@@ -3,7 +3,6 @@ package snapshot
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -229,27 +228,5 @@ func TestVerifyChecksSubtrees(t *testing.T) {
 	}
 	if _, err := s.Verify(context.Background()); err == nil {
 		t.Fatal("expected sub-tree hash mismatch to be detected")
-	}
-}
-
-func TestVerifyPassesAfterPack(t *testing.T) {
-	s, work := testStore(t)
-	for i := 0; i < 600; i++ {
-		writeFile(t, work, fmt.Sprintf("f%03d.txt", i), fmt.Sprintf("content %d", i))
-	}
-	if _, err := s.Snapshot(context.Background(), "main", work); err != nil {
-		t.Fatal(err)
-	}
-	before, err := s.Verify(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	pr, err := s.Pack(context.Background())
-	if err != nil || pr.ObjectsPacked == 0 {
-		t.Fatalf("pack: %+v %v", pr, err)
-	}
-	after, err := s.Verify(context.Background())
-	if err != nil || after != before {
-		t.Fatalf("verify after pack: n=%d (before %d) err=%v", after, before, err)
 	}
 }

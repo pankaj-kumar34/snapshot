@@ -16,7 +16,6 @@ Highlights:
 
 - **Library-first** public API, zero subprocesses
 - **Stat-cache incremental engine**: unchanged files are never read or hashed; an unchanged 10k-file repo snapshots in ~100ms. Edits are detected by size+mode+mtime+ctime+inode, plus a racy-clean rule for files rewritten within the same timestamp tick
-- **No idle churn**: the optional watcher scans only on filesystem events — a quiet tree costs zero CPU/IO
 - **True rollback**: `Restore{Mirror: true}` deletes files not in the snapshot (merge mode available too)
 - **Permanent snapshot IDs**: GC never rewrites commit ancestry
 - **Bounded memory**: peak RAM ≈ one file's size
@@ -25,7 +24,7 @@ Highlights:
 ## Install
 
 ```
-go get github.com/pankaj-kumar34/snapshot
+go get github.com/pankaj-kumar34/snapshot/v2
 ```
 
 ## Usage
@@ -48,14 +47,6 @@ if res.Commit != "" {
 }
 ```
 
-### Session API
-
-```go
-sess, err := store.NewSession(worktree)
-res, _ := sess.Checkpoint(ctx)
-ids, _ := sess.Log(ctx, 100) // newest first
-```
-
 ### Browse and undo
 
 ```go
@@ -70,24 +61,6 @@ store.RestorePath(ctx, id, "src/payments.go", "/tmp/fix", snapshot.RestoreOpts{}
 
 // or merge without deleting extras:
 store.Restore(ctx, id, target, snapshot.RestoreOpts{Force: true})
-```
-
-### Background watching (no idle scan)
-
-```go
-go store.Watch(ctx, "agent-1", worktree, snapshot.WatchOpts{
-    Debounce:    200 * time.Millisecond,
-    MinInterval: time.Second,
-})
-
-for ev := range store.Events() {
-    switch ev.Kind {
-    case snapshot.EventSnapshotCommitted:
-        // ev.Commit, ev.Duration
-    case snapshot.EventSnapshotFailed:
-        // ev.Err — also see store.Verify(ctx)
-    }
-}
 ```
 
 ### Maintenance
@@ -144,13 +117,8 @@ _ = store.DeleteStream("chat-1") // GC reclaims orphans; surviving IDs never cha
 | `Diff(ctx, a, b)` | Path-level A/M/D between any two snapshots |
 | `Restore(ctx, id, target, opts)` | Full-tree restore (merge or mirror; atomic writes, file↔dir safe) |
 | `RestorePath(ctx, id, path, target, opts)` | Single file/directory restore (re-roots directory contents; `Mirror` disallowed on sub-paths) |
-| `Watch(ctx, stream, root, opts)` | Event-driven watcher (optional; suppressed during restores) |
-| `Events()` | Commit/failed/watcher-error channel |
-| `NewSession(worktree)` | Bundled stream handle |
 | `Verify(ctx)` | Integrity scrub |
 | `GC(ctx, opts)` | Sweep unreachable objects and stale `.tmp-*` files (never rewrites ancestry) |
-| `Prune(ctx, policy)` | Opt-in history truncation (rewrites ancestry; `Mapping` translates IDs) |
-| `DiffLines(ctx, a, b, limit)` | Line-level unified diff between snapshots |
 
 ### Harness type (one-stop integration)
 
@@ -160,10 +128,9 @@ defer h.Close()
 
 cp1, _ := h.Checkpoint(ctx)              // after each agent turn
 changed, _, _ := h.ChangedSince(ctx, cp1.ID) // cheap pre-turn guard
-diffs, _ := h.DiffLines(ctx, cp1.ID, cp2.ID, 200)
 _ = h.Rollback(ctx, cp1.ID)              // true undo (mirror)
 _ = h.RollbackPath(ctx, cp1.ID, "src/x.go") // surgical single-file undo
-_ = h.Prune(ctx, snapshot.RetentionPolicy{KeepLast: 50, AllowRewrite: true})
+_ = h.DeleteStream()                     // drop stream so GC reclaims orphans
 ```
 
 ## Guarantees
@@ -176,8 +143,6 @@ _ = h.Prune(ctx, snapshot.RetentionPolicy{KeepLast: 50, AllowRewrite: true})
 
 ## Current limitations
 
-- Line diffs use LCS DP capped at ~5k×5k lines per file (larger fall back to whole-file replace).
-- `Prune` rewrites ancestry (opt-in only): content-addressed commits embed their parent, so truncating history remaps every retained commit's ID. `PruneResult.Mapping` translates old→new IDs; without `AllowRewrite: true` nothing is ever rewritten.
 - Locking: POSIX `flock` + Windows `LockFileEx` (both compile-verified; Windows path is runtime-untested).
 - Files over `MaxFileSize` (default 10MB) are skipped.
 
