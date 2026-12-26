@@ -2,6 +2,8 @@ package snapshot
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +11,8 @@ import (
 	"slices"
 	"sync"
 )
+
+const sinkStateFile = "pushed.json"
 
 // Sink replicates a store's objects and refs to a second location after each
 // snapshot, giving harnesses an off-directory backup without a full re-copy.
@@ -33,7 +37,35 @@ func NewSink(dir string) (*Sink, error) {
 			return nil, fmt.Errorf("snapshot: init sink: %w", err)
 		}
 	}
-	return &Sink{dir: abs, pushed: map[string]string{}}, nil
+	return &Sink{dir: abs, pushed: loadSinkState(abs)}, nil
+}
+
+// loadSinkState reads the persisted stream->head map from the sink directory.
+// Missing or unreadable files yield an empty map so replication falls back to
+// object-level deduplication.
+func loadSinkState(dir string) map[string]string {
+	data, err := os.ReadFile(filepath.Join(dir, sinkStateFile))
+	if err != nil {
+		return map[string]string{}
+	}
+	var pushed map[string]string
+	if err := json.Unmarshal(data, &pushed); err != nil || pushed == nil {
+		return map[string]string{}
+	}
+	return pushed
+}
+
+// saveSinkState atomically persists the stream->head map to the sink directory.
+func (s *Sink) saveSinkState() error {
+	data, err := json.Marshal(s.pushed)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(s.dir, sinkStateFile)
+	if err := atomicWriteFile(path, data, true); err != nil {
+		return err
+	}
+	return syncDir(s.dir)
 }
 
 // Dir returns the sink's destination directory.
@@ -54,8 +86,13 @@ func (s *Sink) Replicate(ctx context.Context, store *Store) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	dirty := false
 	for _, stream := range streams {
 		if ctx.Err() != nil {
+			if dirty {
+				//nolint:errcheck // best-effort persist of already-replicated streams
+				_ = s.saveSinkState()
+			}
 			return ctx.Err()
 		}
 		head, err := readRef(store.dir, stream)
@@ -69,6 +106,10 @@ func (s *Sink) Replicate(ctx context.Context, store *Store) error {
 			return err
 		}
 		s.pushed[stream] = head
+		dirty = true
+	}
+	if dirty {
+		return s.saveSinkState()
 	}
 	return nil
 }
@@ -105,7 +146,7 @@ func (s *Sink) replicateStream(ctx context.Context, store *Store, stream, head s
 			return fmt.Errorf("snapshot: replicate %s: %w", c.Hash, err)
 		}
 	}
-	return s.copyRef(store, stream, head)
+	return s.copyRef(stream, head)
 }
 
 // copyTree copies a tree object and everything beneath it (sub-trees and
@@ -124,18 +165,12 @@ func (s *Sink) copyTree(store *Store, treeHash string, visited map[string]bool) 
 		return fmt.Errorf("read tree %s: %w", treeHash, err)
 	}
 	for len(data) > 0 {
-		sp := bytesIndexByte(data, ' ')
-		if sp < 0 {
+		mode, _, child, next, ok := parseTreeEntry(data)
+		if !ok {
 			return fmt.Errorf("corrupt tree %s", treeHash)
 		}
-		nul := bytesIndexByte(data[sp+1:], 0)
-		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
-			return fmt.Errorf("corrupt tree %s", treeHash)
-		}
-		mode := string(data[:sp])
-		child := encodeHex(data[sp+2+nul : sp+2+nul+sha1RawLen])
-		data = data[sp+2+nul+sha1RawLen:]
-		if mode == "40000" {
+		data = next
+		if mode == modeTree {
 			if err := s.copyTree(store, child, visited); err != nil {
 				return err
 			}
@@ -164,13 +199,17 @@ func (s *Sink) copyObject(store *Store, hash string) error {
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 
-	if src, oerr := os.Open(objectPath(store.dir, hash)); oerr == nil {
+	src, oerr := os.Open(objectPath(store.dir, hash))
+	if oerr == nil {
 		_, cerr := io.Copy(tmp, src)
 		src.Close()
 		if cerr != nil {
 			tmp.Close()
 			return cerr
 		}
+	} else if !errors.Is(oerr, os.ErrNotExist) {
+		tmp.Close()
+		return fmt.Errorf("open object %s: %w", hash, oerr)
 	} else {
 		framed, rerr := store.readFramed(hash)
 		if rerr != nil {
@@ -182,21 +221,28 @@ func (s *Sink) copyObject(store *Store, hash string) error {
 			return cerr
 		}
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, dst)
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(dst))
 }
 
 // copyRef writes a stream head ref at the destination (atomically).
-func (s *Sink) copyRef(_ *Store, stream, hash string) error {
+func (s *Sink) copyRef(stream, hash string) error {
 	return writeRefDur(s.dir, stream, hash, DurabilityCheckpoint)
 }
 
 // VerifySink checks, using only the sink's own files, that every commit,
-// tree and blob reachable from the sink's refs exists. It returns the number
-// of distinct objects checked.
-func (s *Sink) VerifySink(ctx context.Context, _ *Store) (int, error) {
+// tree and blob reachable from the sink's refs exists and matches its hash.
+// It returns the number of distinct objects checked.
+func (s *Sink) VerifySink(ctx context.Context) (int, error) {
 	streams, err := listStreams(s.dir)
 	if err != nil {
 		return 0, err
@@ -234,20 +280,19 @@ func (s *Sink) verifyTreeSink(treeHash string, seen map[string]bool) error {
 	if err != nil {
 		return fmt.Errorf("sink tree %s: %w", treeHash, err)
 	}
+	if want, err := gitHash(kindTree, data); err != nil {
+		return err
+	} else if want != treeHash {
+		return fmt.Errorf("sink tree %s hash mismatch (computed %s)", treeHash, want)
+	}
 	seen[treeHash] = true
 	for len(data) > 0 {
-		sp := bytesIndexByte(data, ' ')
-		if sp < 0 {
+		mode, _, child, next, ok := parseTreeEntry(data)
+		if !ok {
 			return fmt.Errorf("sink tree %s corrupt", treeHash)
 		}
-		nul := bytesIndexByte(data[sp+1:], 0)
-		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
-			return fmt.Errorf("sink tree %s corrupt", treeHash)
-		}
-		mode := string(data[:sp])
-		child := encodeHex(data[sp+2+nul : sp+2+nul+sha1RawLen])
-		data = data[sp+2+nul+sha1RawLen:]
-		if mode == "40000" {
+		data = next
+		if mode == modeTree {
 			if err := s.verifyTreeSink(child, seen); err != nil {
 				return err
 			}
@@ -280,15 +325,24 @@ func (s *Sink) readPayloadSink(hash string) ([]byte, error) {
 	return stripObjectHeader(data, true, hash)
 }
 
-// readCommitMetaSink reads commit metadata from the sink's own objects.
+// readCommitMetaSink reads and hash-verifies commit metadata from the sink.
 func (s *Sink) readCommitMetaSink(hash string) (*CommitMeta, error) {
 	data, err := os.ReadFile(objectPath(s.dir, hash))
 	if err != nil {
 		return nil, err
 	}
-	payload, err := decompress(data)
+	framed, err := decompress(data)
 	if err != nil {
 		return nil, err
 	}
-	return parseCommitPayload(hash, payload)
+	payload, err := stripObjectHeader(framed, false, hash)
+	if err != nil {
+		return nil, err
+	}
+	if want, err := gitHash(kindCommit, payload); err != nil {
+		return nil, err
+	} else if want != hash {
+		return nil, fmt.Errorf("sink commit %s hash mismatch (computed %s)", hash, want)
+	}
+	return parseCommitPayload(hash, framed)
 }

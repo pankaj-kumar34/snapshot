@@ -34,7 +34,7 @@ func TestSinkReplicatesPackedObjects(t *testing.T) {
 	if err := sink.Replicate(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	n, err := sink.VerifySink(ctx, s)
+	n, err := sink.VerifySink(ctx)
 	if err != nil || n < 600 {
 		t.Fatalf("sink verify after pack: n=%d err=%v", n, err)
 	}

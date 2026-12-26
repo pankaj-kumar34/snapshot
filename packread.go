@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -40,20 +41,13 @@ func loadPackReadersInDir(packDir string) ([]*packReader, error) {
 	sort.Strings(idxFiles)
 	var readers []*packReader
 	for _, idx := range idxFiles {
-		r, err := openPackReader(trimSuffix(idx, ".idx")+".pack", idx)
+		r, err := openPackReader(strings.TrimSuffix(idx, ".idx")+".pack", idx)
 		if err != nil {
 			continue // unreadable pack: skip; loose copies may still exist
 		}
 		readers = append(readers, r)
 	}
 	return readers, nil
-}
-
-func trimSuffix(s, suf string) string {
-	if len(s) >= len(suf) && s[len(s)-len(suf):] == suf {
-		return s[:len(s)-len(suf)]
-	}
-	return s
 }
 
 // openPackReader parses a v2 .idx into a hash->offset map.
@@ -192,9 +186,13 @@ func readPackEntryHeader(
 	size = uint64(b & packSizeLowMask)
 	shift := uint(packHeaderShift)
 	pos := 1
+	const maxPackSizeShift = 64
 	for b&packSizeContHigh != 0 {
 		if pos >= n {
 			return 0, 0, 0, errors.New("snapshot: truncated pack header")
+		}
+		if shift >= maxPackSizeShift {
+			return 0, 0, 0, errors.New("snapshot: pack entry size overflow")
 		}
 		b = hdr[pos]
 		pos++
@@ -218,14 +216,20 @@ func inflateExact(ra io.ReaderAt, packSize, dataOff int64, size uint64) ([]byte,
 	payload := make([]byte, 0, min(size, maxPrealloc))
 	tmp := make([]byte, packReadChunk)
 	for uint64(len(payload)) < size {
-		n, err := zr.Read(tmp)
+		rem := size - uint64(len(payload))
+		toRead := min(uint64(len(tmp)), rem)
+		n, rerr := zr.Read(tmp[:toRead])
 		payload = append(payload, tmp[:n]...)
-		if err != nil {
+		if rerr != nil {
 			if uint64(len(payload)) < size {
-				return nil, fmt.Errorf("snapshot: pack payload short read: %w", err)
+				return nil, fmt.Errorf("snapshot: pack payload short read: %w", rerr)
 			}
 			break
 		}
+	}
+	var extra [1]byte
+	if n, rerr := zr.Read(extra[:]); n > 0 || (rerr != nil && !errors.Is(rerr, io.EOF)) {
+		return nil, errors.New("snapshot: pack payload exceeds declared size")
 	}
 	return payload, nil
 }

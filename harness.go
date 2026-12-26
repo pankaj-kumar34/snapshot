@@ -3,7 +3,6 @@ package snapshot
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"time"
 )
@@ -232,5 +231,3 @@ func (h *Harness) latestID(ctx context.Context) (string, error) {
 	}
 	return log[0].Commit, nil
 }
-
-var _ = os.Getpid

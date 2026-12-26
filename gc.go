@@ -2,7 +2,6 @@ package snapshot
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,21 +12,7 @@ import (
 
 // GCOptions configures garbage collection.
 type GCOptions struct {
-	// KeepPerStream is ignored.
-	//
-	// Deprecated: GC never removes snapshots (their IDs are permanent); it only
-	// deletes objects unreachable from any stream head. Use Prune to drop old
-	// snapshots.
-	KeepPerStream int
-	// KeepDuration is ignored.
-	//
-	// Deprecated: see KeepPerStream.
-	KeepDuration time.Duration
-	// MaxStoreBytes is ignored.
-	//
-	// Deprecated: see KeepPerStream.
-	MaxStoreBytes int64
-	// DryRun reports what would be deleted without deleting.
+	// DryRun reports what would be deleted without deleting or repacking.
 	DryRun bool
 }
 
@@ -40,7 +25,8 @@ type GCResult struct {
 }
 
 // GC deletes loose objects that are unreachable from every stream head (for
-// example blobs left behind by failed snapshots or by Prune) and stale temp
+// example blobs left behind by failed snapshots or by Prune), compacts or
+// removes packfiles containing unreachable objects, and reaps stale temp
 // files. It never removes a snapshot or changes an ID. It excludes concurrent
 // snapshots while it runs.
 func (s *Store) GC(ctx context.Context, opts GCOptions) (*GCResult, error) {
@@ -66,7 +52,119 @@ func (s *Store) GC(ctx context.Context, opts GCOptions) (*GCResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &GCResult{DryRun: opts.DryRun, ObjectsDeleted: swp.Deleted, BytesReclaimed: swp.Bytes}, nil
+	packSwp, err := s.sweepPacks(reachable, opts.DryRun)
+	if err != nil {
+		return nil, err
+	}
+	return &GCResult{
+		DryRun:         opts.DryRun,
+		ObjectsDeleted: swp.Deleted + packSwp.Deleted,
+		BytesReclaimed: swp.Bytes + packSwp.Bytes,
+	}, nil
+}
+
+// sweepPacks removes packfiles with no reachable objects and repacks packs
+// that contain a mix of reachable and unreachable objects. Caller must hold
+// s.maint.Lock().
+func (s *Store) sweepPacks(reachable map[string]bool, dryRun bool) (sweepResult, error) {
+	packs, err := s.packReaders()
+	if err != nil {
+		return sweepResult{}, err
+	}
+	var res sweepResult
+	var toRemove []*packReader
+	for _, p := range packs {
+		keep := make([]string, 0, len(p.offsets))
+		for h := range p.offsets {
+			if reachable[h] {
+				keep = append(keep, h)
+			}
+		}
+		dead := len(p.offsets) - len(keep)
+		if dead == 0 {
+			continue
+		}
+		oldBytes := fileSize(p.packPath) + fileSize(p.idxPath)
+		if dryRun {
+			res.Deleted += dead
+			if len(keep) == 0 {
+				res.Bytes += oldBytes
+			} else if len(p.offsets) > 0 {
+				res.Bytes += oldBytes * int64(dead) / int64(len(p.offsets))
+			}
+			continue
+		}
+		var newBytes int64
+		if len(keep) > 0 {
+			sort.Strings(keep)
+			repacked, err := s.repackFromReader(p, keep)
+			if err != nil {
+				return res, err
+			}
+			if repacked.PackFile == p.packPath {
+				continue // unchanged pack
+			}
+			newBytes = fileSize(repacked.PackFile) + fileSize(repacked.IdxFile)
+		}
+		res.Deleted += dead
+		if oldBytes > newBytes {
+			res.Bytes += oldBytes - newBytes
+		}
+		toRemove = append(toRemove, p)
+	}
+	if len(toRemove) == 0 {
+		return res, nil
+	}
+	return res, s.removePackReaders(toRemove)
+}
+
+func (s *Store) removePackReaders(toRemove []*packReader) error {
+	s.mu.Lock()
+	oldAll := s.packs
+	s.packs = nil
+	s.mu.Unlock()
+	for _, p := range oldAll {
+		p.close()
+	}
+	for _, p := range toRemove {
+		if err := os.Remove(p.packPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Remove(p.idxPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) repackFromReader(p *packReader, keep []string) (*PackResult, error) {
+	f, size, err := p.openFile()
+	if err != nil {
+		return nil, err
+	}
+	res, packed, err := s.writePackFromObjs(keep, func(hash string) (packObjType, []byte, error) {
+		off, ok := p.offsets[hash]
+		if !ok {
+			return 0, nil, fmt.Errorf("snapshot: missing packed object %s", hash)
+		}
+		return readPackedEntry(f, size, int64(off)) //nolint:gosec // idx-validated offset
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(packed) != len(keep) {
+		return nil, fmt.Errorf("snapshot: repack exceeded %d-byte limit (%d of %d objects)",
+			packMaxBytes, len(packed), len(keep))
+	}
+	return res, nil
+}
+
+func fileSize(path string) int64 {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
 }
 
 // markReachable marks every object reachable from stream heads.
@@ -115,23 +213,17 @@ func (s *Store) markTreeHierarchy(treeHash string, reachable map[string]bool) er
 		return err
 	}
 	for len(data) > 0 {
-		sp := bytesIndexByte(data, ' ')
-		if sp < 0 {
+		mode, _, child, next, ok := parseTreeEntry(data)
+		if !ok {
 			return nil
 		}
-		nul := bytesIndexByte(data[sp+1:], 0)
-		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
-			return nil
-		}
-		mode := string(data[:sp])
-		raw := data[sp+2+nul : sp+2+nul+sha1RawLen]
-		data = data[sp+2+nul+sha1RawLen:]
-		if mode == "40000" {
-			if err := s.markTreeHierarchy(encodeHex(raw), reachable); err != nil {
+		data = next
+		if mode == modeTree {
+			if err := s.markTreeHierarchy(child, reachable); err != nil {
 				return err
 			}
 		} else {
-			reachable[encodeHex(raw)] = true
+			reachable[child] = true
 		}
 	}
 	return nil
@@ -290,18 +382,12 @@ func (s *Store) verifyTree(hash string, seen map[string]bool) error {
 	}
 	seen[hash] = true
 	for len(data) > 0 {
-		sp := indexByte(data, ' ')
-		if sp < 0 {
+		mode, _, child, next, ok := parseTreeEntry(data)
+		if !ok {
 			return fmt.Errorf("snapshot: corrupt tree %s", hash)
 		}
-		nul := indexByte(data[sp+1:], 0)
-		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
-			return fmt.Errorf("snapshot: corrupt tree %s", hash)
-		}
-		mode := string(data[:sp])
-		child := encodeHex(data[sp+2+nul : sp+2+nul+sha1RawLen])
-		data = data[sp+2+nul+sha1RawLen:]
-		if mode == "40000" {
+		data = next
+		if mode == modeTree {
 			err = s.verifyTree(child, seen)
 		} else if !seen[child] {
 			if err = s.verifyHashed(child, kindBlob); err == nil {
@@ -331,5 +417,3 @@ func (s *Store) verifyHashed(hash string, kind objectKind) error {
 	}
 	return nil
 }
-
-var _ = errors.New

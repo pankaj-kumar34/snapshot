@@ -6,18 +6,14 @@ import (
 	"os"
 )
 
-// flock wraps a byte-range lock on .snapshot/lock for cross-process safety.
-// Windows uses LockFileEx via os-level locking; simplified here to an
-// exclusive open-with-share-flag approach documented in the README.
+// flock wraps a byte-range lock on .snapshot/lock using LockFileEx for
+// cross-process safety.
 type flock struct {
 	f *os.File
 }
 
 func acquireFlock(path string, nonBlocking bool) (*flock, error) {
-	// Windows: os.OpenFile with O_EXCL semantics is not a persistent lock;
-	// use golang.org/x/sys/windows LockFileEx. For now, use a lock file with
-	// create-exclusive semantics as the portable approximation.
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, filePerm)
 	if err != nil {
 		return nil, err
 	}
@@ -32,5 +28,7 @@ func (l *flock) release() error {
 	if l == nil || l.f == nil {
 		return nil
 	}
+	//nolint:errcheck // unlock failure is superseded by closing the handle next
+	_ = unlockRange(l.f)
 	return l.f.Close()
 }

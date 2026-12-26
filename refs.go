@@ -2,7 +2,6 @@ package snapshot
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,17 +66,36 @@ func refPath(dir, stream string) string {
 
 const hexUpper = "0123456789ABCDEF"
 
+// isWindowsReservedName reports whether name's base stem (before any '.') is a
+// reserved Windows device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
+func isWindowsReservedName(name string) bool {
+	stem := name
+	if before, _, ok := strings.Cut(name, "."); ok {
+		stem = before
+	}
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
 // encodeStreamName maps a stream name to a filesystem-safe file name. The
 // mapping is injective (distinct streams never share a file): '%' and every
 // byte that is unsafe on common filesystems is percent-encoded, as is a
-// leading '.' and a trailing '.' or ' ' (so "." and ".." can never occur).
+// leading '.' and a trailing '.' or ' ' (so "." and ".." can never occur),
+// and the first byte of a Windows reserved device name.
 // Ordinary names such as "main" or "agent-1" are unchanged.
 func encodeStreamName(name string) string {
+	encodeFirst := isWindowsReservedName(name)
 	var b strings.Builder
 	for i := 0; i < len(name); i++ {
 		c := name[i]
 		unsafe := c < 0x20 || c == 0x7f || strings.IndexByte(`%/\:*?"<>|`, c) >= 0 ||
-			(i == 0 && c == '.') || (i == len(name)-1 && (c == '.' || c == ' '))
+			(i == 0 && (c == '.' || encodeFirst)) || (i == len(name)-1 && (c == '.' || c == ' '))
 		if unsafe {
 			b.WriteByte('%')
 			b.WriteByte(hexUpper[c>>4])
@@ -124,5 +142,3 @@ func validateStreamName(stream string) error {
 	}
 	return nil
 }
-
-var _ = fmt.Sprintf

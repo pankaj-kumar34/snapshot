@@ -6,6 +6,58 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-26
+
+### Breaking Changes
+- Removed deprecated ignored fields from `GCOptions` (`KeepPerStream`,
+  `KeepDuration`, `MaxStoreBytes`).
+- Removed unused `*Store` parameter from `Sink.VerifySink`
+  (now `VerifySink(ctx context.Context) (int, error)`).
+
+### Added
+- **Packfile compaction in `GC`**: `Store.GC` now removes packfiles with no
+  reachable objects and repacks packs containing a mix of reachable and
+  unreachable objects (with `DryRun` estimates).
+- **Persistent replication state**: `Sink` persists its `pushed` stream-head
+  map to `pushed.json` across restarts so `Replicate` skips already-pushed
+  history.
+
+### Fixed
+- **Object error propagation**: `readRawObject` and `readFromPack` now return
+  non-`ErrNotExist` errors (e.g. `EACCES`/`EISDIR`/pack corruption) instead of
+  masking them as `os.ErrNotExist`; `readTreeWithSizes`, `DiffLines`, and
+  `Sink.copyObject` propagate read/open errors cleanly.
+- **Packfile CRC ordering**: `buildPackIdx` computes CRC32s before sorting
+  entries by hash, preventing panics or invalid CRCs on unsorted input.
+- **Pack reader bounds**: `readPackEntryHeader` rejects varint shift overflow
+  and `inflateExact` caps output to the declared size while rejecting trailing
+  bytes; `parseLooseObject` checks exact `"blob "`/`"tree "`/`"commit "` headers.
+- **Stat-cache safety**: `decodeBinaryStatCache` rejects impossible entry
+  counts and trailing bytes; `anyRacy` delegates to `racyClean` so `CTime == 0`
+  entries settle cleanly.
+- **`VerifySink` completeness**: verifies commit and tree SHA-1 hashes in
+  addition to blobs, and `copyObject` fsyncs temp files and parent directories.
+- **`RevertRoots` lock scope**: holds `s.maint.RLock()` across both the
+  optional safety snapshot and the revert itself, closing the race window with
+  `DeleteStream`/`Prune`.
+- **Windows portability**: `encodeStreamName` escapes reserved device names
+  (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`); `lockRange` checks
+  `ERROR_LOCK_VIOLATION`; `flock.release()` calls `UnlockFileEx`.
+
+### Performance
+- Reused `zlibWriterPool` in `writePackedObject`.
+- Flattened `lcsChanges` DP table from `[][]int` to a single `[]int`.
+- Parsed unframed commit payloads directly in `readCommitMetaStore`.
+- Cached per-root `.gitignore` matchers (`rootIgns`) in `SnapshotRoots`.
+
+### Changed
+- Deduplicated Git tree parsing (`parseTreeEntry` + `modeTree`), atomic file
+  writes (`atomicWriteFile`), parallel worker pool (`runParallel[T]`), and path
+  diffing (`diffMaps`); replaced custom `indexByte`/`bytesIndexByte`/
+  `hasPrefix`/`trimSuffix` with stdlib equivalents.
+- Extracted `commit.go` from `snapshot.go` and `revert.go` from `multiroots.go`.
+- Removed dead `var _ = ...` placeholders and unused imports.
+
 ## [0.5.2] - 2026-12-26
 
 ### Fixed

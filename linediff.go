@@ -46,7 +46,10 @@ func (s *Store) DiffLines(ctx context.Context, a, b string, limit int) ([]LineDi
 		if limit > 0 && emitted >= limit {
 			break
 		}
-		ld := s.buildLineDiff(trees, pd, limit-emitted)
+		ld, err := s.buildLineDiff(trees, pd, limit-emitted)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, ld)
 		emitted += len(ld.Lines)
 	}
@@ -111,32 +114,34 @@ func (s *Store) loadDiffTrees(a, b string) (*diffTrees, error) {
 
 // buildLineDiff produces the line diff for one changed path, capped at
 // maxLines (0 = unlimited).
-func (s *Store) buildLineDiff(t *diffTrees, pd DiffEntry, maxLines int) LineDiff {
+func (s *Store) buildLineDiff(t *diffTrees, pd DiffEntry, maxLines int) (LineDiff, error) {
 	ld := LineDiff{Path: pd.Path, State: pd.State}
 	ea, eb := t.a[pd.Path], t.b[pd.Path]
-	oldBlob := s.entryBlob(&ea)
-	newBlob := s.entryBlob(&eb)
+	oldBlob, err := s.entryBlob(&ea)
+	if err != nil {
+		return LineDiff{}, fmt.Errorf("snapshot: diff %s: %w", pd.Path, err)
+	}
+	newBlob, err := s.entryBlob(&eb)
+	if err != nil {
+		return LineDiff{}, fmt.Errorf("snapshot: diff %s: %w", pd.Path, err)
+	}
 	if isBinaryBytes(oldBlob) || isBinaryBytes(newBlob) {
 		ld.Lines = []LineChange{{Kind: ' ', Text: "Binary file differs"}}
-		return ld
+		return ld, nil
 	}
 	ld.Lines = diffLinesLCS(splitLines(oldBlob), splitLines(newBlob))
 	if maxLines > 0 && len(ld.Lines) > maxLines {
 		ld.Lines = ld.Lines[:maxLines]
 	}
-	return ld
+	return ld, nil
 }
 
-// entryBlob reads one entry's raw blob bytes; unreadable blobs yield nil.
-func (s *Store) entryBlob(e *Entry) []byte {
+// entryBlob reads one entry's raw blob bytes.
+func (s *Store) entryBlob(e *Entry) ([]byte, error) {
 	if e.Hash == "" {
-		return nil
+		return nil, nil
 	}
-	blob, err := s.readObject(e.Hash)
-	if err != nil {
-		return nil
-	}
-	return blob
+	return s.readObject(e.Hash)
 }
 
 func splitLines(data []byte) []string {
@@ -153,7 +158,7 @@ func isBinaryBytes(data []byte) bool {
 	if len(data) > binaryProbeBytes {
 		data = data[:binaryProbeBytes]
 	}
-	return bytesIndexByte(data, 0) >= 0
+	return bytes.IndexByte(data, 0) >= 0
 }
 
 // diffLinesLCS computes a line diff using LCS-based matching (Myers-lite:
@@ -197,33 +202,35 @@ func diffLinesLCS(oldLines, newLines []string) []LineChange {
 	return out
 }
 
-// lcsChanges builds the edit script for two line slices using an LCS DP table.
+// lcsChanges builds the edit script for two line slices using a flat LCS DP table.
 func lcsChanges(oldLines, newLines []string) []LineChange {
 	n, m := len(oldLines), len(newLines)
-	dp := make([][]int, n+1)
-	for i := range dp {
-		dp[i] = make([]int, m+1)
-	}
+	stride := m + 1
+	dp := make([]int, (n+1)*stride)
 	for i := n - 1; i >= 0; i-- {
+		row := i * stride
+		nextRow := row + stride
 		for j := m - 1; j >= 0; j-- {
 			if oldLines[i] == newLines[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
+				dp[row+j] = dp[nextRow+j+1] + 1
+			} else if dp[nextRow+j] >= dp[row+j+1] {
+				dp[row+j] = dp[nextRow+j]
 			} else {
-				dp[i][j] = dp[i][j+1]
+				dp[row+j] = dp[row+j+1]
 			}
 		}
 	}
 	var out []LineChange
 	i, j := 0, 0
 	for i < n && j < m {
+		row := i * stride
+		nextRow := row + stride
 		switch {
 		case oldLines[i] == newLines[j]:
 			out = append(out, LineChange{Kind: ' ', Text: oldLines[i]})
 			i++
 			j++
-		case dp[i+1][j] >= dp[i][j+1]:
+		case dp[nextRow+j] >= dp[row+j+1]:
 			out = append(out, LineChange{Kind: '-', Text: oldLines[i]})
 			i++
 		default:

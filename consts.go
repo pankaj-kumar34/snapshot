@@ -15,9 +15,10 @@ const (
 	hexNibbleShift = 4
 	hexNibbleMask  = 0xf
 
-	// modeFile / modeExecutable are git tree modes for regular files.
+	// modeFile / modeExecutable / modeTree are git tree modes.
 	modeFile       = "100644"
 	modeExecutable = "100755"
+	modeTree       = "40000"
 
 	// defaultMaxFileSize is the per-file capture limit (10MB).
 	defaultMaxFileSize = 10 << 20

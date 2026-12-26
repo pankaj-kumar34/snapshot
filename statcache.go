@@ -78,6 +78,11 @@ func decodeBinaryStatCache(data []byte, c *statCache) bool {
 	pos := len(statCacheMagic)
 	count := binary.BigEndian.Uint32(data[pos : pos+4])
 	pos += 4
+	// Each encoded entry needs at least pathLen(2) + modeCode(1) + hasHash(1) + statFields(32).
+	const minStatEntryBytes = 36
+	if int64(count) > int64(len(data)-pos)/minStatEntryBytes {
+		return false
+	}
 	entries := make(map[string]Entry, count)
 	for range count {
 		e, next, ok := decodeStatEntry(data, pos)
@@ -86,6 +91,9 @@ func decodeBinaryStatCache(data []byte, c *statCache) bool {
 		}
 		entries[e.Path] = e
 		pos = next
+	}
+	if pos != len(data) {
+		return false
 	}
 	c.entries = entries
 	return true
@@ -204,7 +212,7 @@ func (c *statCache) saveIfDirty(dir, stream string) error {
 		return err
 	}
 	buf := encodeBinaryStatCache(c.entries)
-	if err := atomicWriteBytes(path, buf); err != nil {
+	if err := atomicWriteFile(path, buf, false); err != nil {
 		return err
 	}
 	c.dirty = false
@@ -243,42 +251,6 @@ func encodeBinaryStatCache(entries map[string]Entry) []byte {
 	return buf
 }
 
-// atomicWriteBytes writes content via temp file + rename.
-func atomicWriteBytes(path string, content []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(content); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
-}
-
-// atomicWriteString writes content via temp file + rename.
-func atomicWriteString(path, content string) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.WriteString(content); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
-}
-
 // loadStamp reads the validating snapshot's start time (UnixNano). A missing or
 // unreadable stamp yields 0, which disables the racy-clean rule for this cache.
 func loadStamp(dir, stream string) int64 {
@@ -311,7 +283,7 @@ func advanceStamp(dir, stream string, prev, now int64, entries map[string]Entry)
 		return
 	}
 	//nolint:errcheck // best-effort: a lost stamp only costs a future re-read
-	_ = atomicWriteString(stampPath(dir, stream), strconv.FormatInt(now, 10)+"\n")
+	_ = atomicWriteFile(stampPath(dir, stream), []byte(strconv.FormatInt(now, 10)+"\n"), false)
 }
 
 // anyRacy reports whether any entry's timestamps are not older than stamp.
@@ -320,10 +292,7 @@ func anyRacy(entries map[string]Entry, stamp int64) bool {
 		return false
 	}
 	for _, e := range entries {
-		if e.CTime == 0 {
-			continue // platform has no ctime; racy rule cannot apply
-		}
-		if e.MTime >= stamp || e.CTime >= stamp {
+		if racyClean(&e, stamp) {
 			return true
 		}
 	}

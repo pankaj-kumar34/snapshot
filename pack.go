@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -38,6 +39,7 @@ type packedObj struct {
 	hash   string
 	kind   packObjType
 	offset uint64
+	crc    uint32
 }
 
 // PackResult summarizes one Pack run.
@@ -118,10 +120,28 @@ func (s *Store) listLooseObjects(ctx context.Context) ([]string, error) {
 	return out, err
 }
 
-// writePack writes pack-<sha>.pack and pack-<sha>.idx atomically.
+// writePack writes pack-<sha>.pack and pack-<sha>.idx atomically from loose objects.
 // It packs a prefix of hashes (bounded by packMaxBytes) and returns the hashes
 // that were actually packed.
 func (s *Store) writePack(hashes []string) (*PackResult, []string, error) {
+	return s.writePackFromObjs(hashes, func(hash string) (packObjType, []byte, error) {
+		data, err := os.ReadFile(objectPath(s.dir, hash))
+		if err != nil {
+			return 0, nil, fmt.Errorf("snapshot: pack read %s: %w", hash, err)
+		}
+		kind, payload, err := parseLooseObject(data)
+		if err != nil {
+			return 0, nil, fmt.Errorf("snapshot: pack parse %s: %w", hash, err)
+		}
+		return kind, payload, nil
+	})
+}
+
+// writePackFromObjs builds and writes a packfile + v2 idx from hashes using
+// readObj to fetch each object's type and raw payload.
+func (s *Store) writePackFromObjs(
+	hashes []string, readObj func(hash string) (packObjType, []byte, error),
+) (*PackResult, []string, error) {
 	var objs []packedObj
 	var buf bytes.Buffer
 	const headerLen = 12
@@ -132,19 +152,16 @@ func (s *Store) writePack(hashes []string) (*PackResult, []string, error) {
 		if buf.Len()-headerLen >= packMaxBytes {
 			break
 		}
-		data, err := os.ReadFile(objectPath(s.dir, hash))
+		kind, payload, err := readObj(hash)
 		if err != nil {
-			return nil, nil, fmt.Errorf("snapshot: pack read %s: %w", hash, err)
-		}
-		kind, payload, err := parseLooseObject(data)
-		if err != nil {
-			return nil, nil, fmt.Errorf("snapshot: pack parse %s: %w", hash, err)
+			return nil, nil, err
 		}
 		offset := uint64(buf.Len()) //nolint:gosec // bounded by packMaxBytes
 		if err := writePackedObject(&buf, kind, payload); err != nil {
 			return nil, nil, err
 		}
-		objs = append(objs, packedObj{hash: hash, kind: kind, offset: offset})
+		crc := crc32.ChecksumIEEE(buf.Bytes()[offset:])
+		objs = append(objs, packedObj{hash: hash, kind: kind, offset: offset, crc: crc})
 	}
 	packed := hashes[:len(objs)]
 
@@ -164,19 +181,19 @@ func (s *Store) writePack(hashes []string) (*PackResult, []string, error) {
 	if err := os.MkdirAll(filepath.Dir(packPath), dirPerm); err != nil {
 		return nil, nil, err
 	}
-	if err := atomicWrite(packPath, buf.Bytes()); err != nil {
+	if err := atomicWriteFile(packPath, buf.Bytes(), true); err != nil {
 		return nil, nil, err
 	}
 
 	// index: sorted by hash, fanout table + entries + trailer
-	idx, err := buildPackIdx(objs, buf.Bytes(), sum)
+	idx, err := buildPackIdx(objs, sum)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := atomicWrite(idxPath, idx); err != nil {
+	if err := atomicWriteFile(idxPath, idx, true); err != nil {
 		return nil, nil, err
 	}
-	// The pack and idx must be durable before their loose originals go away.
+	// The pack and idx must be durable before their originals go away.
 	if s.dur != DurabilityFast {
 		if err := syncDir(filepath.Dir(packPath)); err != nil {
 			return nil, nil, err
@@ -200,26 +217,24 @@ func parseLooseObject(raw []byte) (packObjType, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	i := bytesIndexByte(payload, 0)
-	if i < 0 {
+	before, after, ok := bytes.Cut(payload, []byte{0})
+	if !ok {
 		return 0, nil, errors.New("no header")
 	}
-	header := string(payload[:i])
+	header := string(before)
 	var kind packObjType
 	switch {
-	case hasPrefix(header, "blob"):
+	case strings.HasPrefix(header, "blob "):
 		kind = packObjBlob
-	case hasPrefix(header, "tree"):
+	case strings.HasPrefix(header, "tree "):
 		kind = packObjTree
-	case hasPrefix(header, "commit"):
+	case strings.HasPrefix(header, "commit "):
 		kind = packObjCommit
 	default:
 		return 0, nil, fmt.Errorf("unknown object kind %q", header)
 	}
-	return kind, payload[i+1:], nil
+	return kind, after, nil
 }
-
-func hasPrefix(s, p string) bool { return len(s) >= len(p) && s[:len(p)] == p }
 
 // writePackedObject emits the type/size varint header + zlib payload.
 func writePackedObject(buf *bytes.Buffer, kind packObjType, payload []byte) error {
@@ -243,20 +258,35 @@ func writePackedObject(buf *bytes.Buffer, kind packObjType, payload []byte) erro
 			return err
 		}
 	}
-	zw, err := zlib.NewWriterLevel(buf, zlib.BestSpeed)
-	if err != nil {
-		return err
+	var zw *zlib.Writer
+	if v := zlibWriterPool.Get(); v != nil {
+		if w, ok := v.(*zlib.Writer); ok && w != nil {
+			zw = w
+			zw.Reset(buf)
+		}
+	}
+	if zw == nil {
+		var err error
+		zw, err = zlib.NewWriterLevel(buf, zlib.BestSpeed)
+		if err != nil {
+			return err
+		}
 	}
 	if _, err := zw.Write(payload); err != nil {
 		zw.Close()
 		return err
 	}
-	return zw.Close()
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	zw.Reset(io.Discard)
+	zlibWriterPool.Put(zw)
+	return nil
 }
 
 // buildPackIdx constructs the v2 pack index: magic, fanout, sorted sha1s,
 // crc32s, offsets, pack checksum, idx checksum.
-func buildPackIdx(objs []packedObj, pack []byte, packSum [sha1RawLen]byte) ([]byte, error) {
+func buildPackIdx(objs []packedObj, packSum [sha1RawLen]byte) ([]byte, error) {
 	// sort by hash
 	sort.Slice(objs, func(i, j int) bool { return objs[i].hash < objs[j].hash })
 
@@ -284,14 +314,10 @@ func buildPackIdx(objs []packedObj, pack []byte, packSum [sha1RawLen]byte) ([]by
 		}
 		idx.Write(raw)
 	}
-	// crc32 of each object's byte range in the pack
+	// crc32 of each object's byte range in the pack (computed before sorting)
 	crcs := make([]uint32, len(objs))
 	for i, o := range objs {
-		end := int64(len(pack) - sha1RawLen)
-		if i+1 < len(objs) {
-			end = int64(objs[i+1].offset) //nolint:gosec // bounded by pack size
-		}
-		crcs[i] = crc32.ChecksumIEEE(pack[o.offset:end])
+		crcs[i] = o.crc
 	}
 	if err := writeUint32s(&idx, crcs); err != nil {
 		return nil, err
@@ -307,28 +333,6 @@ func buildPackIdx(objs []packedObj, pack []byte, packSum [sha1RawLen]byte) ([]by
 	idxSum := sha1.Sum(idx.Bytes()) //nolint:gosec // idx trailer is SHA-1 by spec
 	idx.Write(idxSum[:])
 	return idx.Bytes(), nil
-}
-
-// atomicWrite writes data via temp file + rename.
-func atomicWrite(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil { // durable before the rename publishes it
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
 }
 
 // prunEmptyFanout removes now-empty two-hex fanout directories.

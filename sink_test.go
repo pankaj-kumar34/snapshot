@@ -21,10 +21,14 @@ func TestSinkReplicateAndVerify(t *testing.T) {
 
 	// three snapshots
 	var heads []string
+	if err := os.MkdirAll(filepath.Join(work, "sub"), dirPerm); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 3; i++ {
-		os.WriteFile(filepath.Join(work, "a.txt"), []byte{byte('a' + i)}, filePerm)
-		os.WriteFile(filepath.Join(work, "sub", "b.txt"), []byte{byte('x' + i)}, filePerm)
-		if err := os.MkdirAll(filepath.Join(work, "sub"), dirPerm); err != nil {
+		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte{byte('a' + i)}, filePerm); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, "sub", "b.txt"), []byte{byte('x' + i)}, filePerm); err != nil {
 			t.Fatal(err)
 		}
 		res, err := s.Snapshot(ctx, "main", work)
@@ -48,7 +52,7 @@ func TestSinkReplicateAndVerify(t *testing.T) {
 	if err := sink.Replicate(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	n, err := sink.VerifySink(ctx, s)
+	n, err := sink.VerifySink(ctx)
 	if err != nil {
 		t.Fatalf("sink verify: %v", err)
 	}
@@ -60,7 +64,7 @@ func TestSinkReplicateAndVerify(t *testing.T) {
 	if err := sink.Replicate(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sink.VerifySink(ctx, s); err != nil {
+	if _, err := sink.VerifySink(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -73,7 +77,7 @@ func TestSinkReplicateAndVerify(t *testing.T) {
 	if err := sink.Replicate(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sink.VerifySink(ctx, s); err != nil {
+	if _, err := sink.VerifySink(ctx); err != nil {
 		t.Fatal(err)
 	}
 	_ = res4

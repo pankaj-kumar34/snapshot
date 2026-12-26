@@ -1,9 +1,8 @@
 package snapshot
 
 import (
+	"bytes"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -92,7 +91,7 @@ func (s *Store) writeTree(
 		if err != nil {
 			return "", err
 		}
-		children = append(children, treeEntry{Mode: "40000", Name: before, Hash: sub})
+		children = append(children, treeEntry{Mode: modeTree, Name: before, Hash: sub})
 		i = j
 	}
 
@@ -100,10 +99,10 @@ func (s *Store) writeTree(
 	sort.Slice(children, func(i, j int) bool {
 		a, b := children[i], children[j]
 		an, bn := a.Name, b.Name
-		if a.Mode == "40000" {
+		if a.Mode == modeTree {
 			an += "/"
 		}
-		if b.Mode == "40000" {
+		if b.Mode == modeTree {
 			bn += "/"
 		}
 		return an < bn
@@ -176,6 +175,23 @@ func (s *Store) readTreeWithSizes(hash string) ([]Entry, error) {
 	return s.readTree(hash, "", true)
 }
 
+// parseTreeEntry decodes one entry from a serialized Git tree object.
+// It returns ok=false when data is truncated or malformed.
+func parseTreeEntry(data []byte) (mode, name, hash string, rest []byte, ok bool) {
+	sp := bytes.IndexByte(data, ' ')
+	if sp < 0 {
+		return "", "", "", nil, false
+	}
+	nul := bytes.IndexByte(data[sp+1:], 0)
+	if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
+		return "", "", "", nil, false
+	}
+	mode = string(data[:sp])
+	name = string(data[sp+1 : sp+1+nul])
+	raw := data[sp+2+nul : sp+2+nul+sha1RawLen]
+	return mode, name, encodeHex(raw), data[sp+2+nul+sha1RawLen:], true
+}
+
 func (s *Store) readTree(hash, prefix string, withSize bool) ([]Entry, error) {
 	data, err := s.readObject(hash)
 	if err != nil {
@@ -183,22 +199,14 @@ func (s *Store) readTree(hash, prefix string, withSize bool) ([]Entry, error) {
 	}
 	var out []Entry
 	for len(data) > 0 {
-		sp := indexByte(data, ' ')
-		if sp < 0 {
+		mode, name, childHash, next, ok := parseTreeEntry(data)
+		if !ok {
 			return nil, fmt.Errorf("snapshot: corrupt tree %s", hash)
 		}
-		nul := indexByte(data[sp+1:], 0)
-		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
-			return nil, fmt.Errorf("snapshot: corrupt tree %s", hash)
-		}
-		mode := string(data[:sp])
-		name := string(data[sp+1 : sp+1+nul])
-		raw := data[sp+2+nul : sp+2+nul+sha1RawLen]
-		next := data[sp+2+nul+sha1RawLen:]
 		data = next
 		full := prefix + name
-		if mode == "40000" {
-			sub, err := s.readTree(encodeHex(raw), full+"/", withSize)
+		if mode == modeTree {
+			sub, err := s.readTree(childHash, full+"/", withSize)
 			if err != nil {
 				return nil, err
 			}
@@ -207,22 +215,15 @@ func (s *Store) readTree(hash, prefix string, withSize bool) ([]Entry, error) {
 		}
 		size := int64(0)
 		if withSize {
-			if blob, err := s.readObject(encodeHex(raw)); err == nil {
-				size = int64(len(blob))
+			blob, err := s.readObject(childHash)
+			if err != nil {
+				return nil, fmt.Errorf("snapshot: read blob %s: %w", childHash, err)
 			}
+			size = int64(len(blob))
 		}
-		out = append(out, Entry{Path: full, Mode: mode, Hash: encodeHex(raw), Size: size})
+		out = append(out, Entry{Path: full, Mode: mode, Hash: childHash, Size: size})
 	}
 	return out, nil
-}
-
-func indexByte(b []byte, c byte) int {
-	for i, x := range b {
-		if x == c {
-			return i
-		}
-	}
-	return -1
 }
 
 func encodeHex(raw []byte) string {
@@ -234,7 +235,3 @@ func encodeHex(raw []byte) string {
 	}
 	return string(out)
 }
-
-// ensure file/dir helpers exist for restore later.
-var _ = filepath.Join
-var _ = os.Getpid

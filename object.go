@@ -1,10 +1,13 @@
 package snapshot
 
 import (
+	"bytes"
 	"runtime"
+
 	//nolint:gosec // SHA-1 is mandated by the Git object format; not used for security.
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -119,13 +122,18 @@ func (s *Store) readRawObject(hash string) (data []byte, compressed bool, err er
 	if len(hash) < 2 {
 		return nil, false, os.ErrNotExist
 	}
-	if data, err := os.ReadFile(objectPath(s.dir, hash)); err == nil {
+	data, err = os.ReadFile(objectPath(s.dir, hash))
+	if err == nil {
 		return data, true, nil
 	}
-	if packed, perr := s.readFromPack(hash); perr == nil {
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
+	packed, perr := s.readFromPack(hash)
+	if perr == nil {
 		return packed, false, nil
 	}
-	return nil, false, os.ErrNotExist
+	return nil, false, perr
 }
 
 // stripObjectHeader decompresses (if compressed) and removes the
@@ -139,7 +147,7 @@ func stripObjectHeader(data []byte, compressed bool, hash string) ([]byte, error
 		}
 		out = dec
 	}
-	i := bytesIndexByte(out, 0)
+	i := bytes.IndexByte(out, 0)
 	if i < 0 {
 		return nil, fmt.Errorf("snapshot: corrupt object %s", hash)
 	}
@@ -164,8 +172,12 @@ func (s *Store) readFromPack(hash string) ([]byte, error) {
 		return nil, err
 	}
 	for _, p := range packs {
-		if payload, err := p.readObject(hash); err == nil {
+		payload, err := p.readObject(hash)
+		if err == nil {
 			return payload, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
 	}
 	return nil, os.ErrNotExist
@@ -200,15 +212,29 @@ func (s *Store) packReaders() ([]*packReader, error) {
 	return packs, nil
 }
 
-// bytesIndexByte returns the index of c in b, or -1; avoids string
-// conversion allocations the mirror linter flags.
-func bytesIndexByte(b []byte, c byte) int {
-	for i, x := range b {
-		if x == c {
-			return i
+// atomicWriteFile writes data via temp file + rename. When fsync is true, the
+// temp file is fsynced before the rename publishes it.
+func atomicWriteFile(path string, data []byte, fsync bool) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if fsync {
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			return err
 		}
 	}
-	return -1
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 func compressTo(f *os.File, data []byte, dur Durability) error {
@@ -260,8 +286,10 @@ type streamWriter struct {
 	trees     map[string]string
 	treesHead string
 
-	// Cached compiled .gitignore matcher for the stream root (guarded by mu).
-	ign *cachedIgnore
+	// Cached compiled .gitignore matchers (guarded by mu): ign for Snapshot,
+	// rootIgns (keyed by folderID) for SnapshotRoots.
+	ign      *cachedIgnore
+	rootIgns map[string]*cachedIgnore
 }
 
 // syncDir fsyncs a directory so renames/creates within it are durable.

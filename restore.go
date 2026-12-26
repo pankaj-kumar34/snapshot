@@ -127,29 +127,21 @@ func (s *Store) lookupTreePath(treeHash string, parts []string) (string, error) 
 	want := parts[0]
 	isLeaf := len(parts) == 1
 	for len(data) > 0 {
-		sp := indexByte(data, ' ')
-		if sp < 0 {
+		mode, name, childHash, next, ok := parseTreeEntry(data)
+		if !ok {
 			return "", fmt.Errorf("snapshot: corrupt tree %s", treeHash)
 		}
-		nul := indexByte(data[sp+1:], 0)
-		if nul < 0 || len(data) < sp+2+nul+sha1RawLen {
-			return "", fmt.Errorf("snapshot: corrupt tree %s", treeHash)
-		}
-		mode := string(data[:sp])
-		name := string(data[sp+1 : sp+1+nul])
-		raw := data[sp+2+nul : sp+2+nul+sha1RawLen]
-		data = data[sp+2+nul+sha1RawLen:]
+		data = next
 		if name != want {
 			continue
 		}
-		childHash := encodeHex(raw)
 		if isLeaf {
-			if mode == "40000" {
+			if mode == modeTree {
 				return "", ErrNotFound
 			}
 			return childHash, nil
 		}
-		if mode != "40000" {
+		if mode != modeTree {
 			return "", ErrNotFound
 		}
 		return s.lookupTreePath(childHash, parts[1:])
@@ -181,28 +173,15 @@ func (s *Store) Diff(_ context.Context, a, b string) ([]DiffEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	old := map[string]Entry{}
+	oldMap := make(map[string]Entry, len(ea))
 	for _, e := range ea {
-		old[e.Path] = e
+		oldMap[e.Path] = e
 	}
-	var out []DiffEntry
-	seen := map[string]bool{}
+	newMap := make(map[string]Entry, len(eb))
 	for _, e := range eb {
-		seen[e.Path] = true
-		o, ok := old[e.Path]
-		if !ok {
-			out = append(out, DiffEntry{Path: e.Path, State: "A"})
-		} else if o.Hash != e.Hash || o.Mode != e.Mode {
-			out = append(out, DiffEntry{Path: e.Path, State: "M"})
-		}
+		newMap[e.Path] = e
 	}
-	for _, e := range ea {
-		if !seen[e.Path] {
-			out = append(out, DiffEntry{Path: e.Path, State: "D"})
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out, nil
+	return diffMaps(oldMap, newMap), nil
 }
 
 // RestoreOpts controls Restore behavior.

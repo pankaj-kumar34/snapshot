@@ -3,7 +3,6 @@ package snapshot
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"time"
 )
 
@@ -170,8 +169,6 @@ func (s *Store) pruneStream(
 func (s *Store) rewriteCommit(m *CommitMeta, newParent string) (string, error) {
 	return s.writeCommitAt(m.Stream, m.Tree, newParent, m.FilesChanged, m.BytesChanged, m.Time, m.Roots)
 }
-
-var _ = filepath.Join
 
 // retainCount returns how many of the newest commits (chain is newest-first)
 // a policy keeps. ok is false when the policy sets no criteria.
